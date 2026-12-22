@@ -1,0 +1,519 @@
+// browser::keys — keyboard shortcuts and mouse gestures.
+//
+// Both only name a command (browser/actions.xro); `actions::run` does it. The
+// defaults below can be changed in two files, one binding per line ('#' starts a
+// comment):
+//
+//   ~/.config/lumiweb/skroty.conf     ctrl+shift+t = reopen-tab
+//                                     ctrl+w = none        (removes a shortcut)
+//   ~/.config/lumiweb/gesty.conf      DR = close-tab       (L R U D: left, right, up, down)
+//
+// Command names are the ones of actions::name_of. Keys: a character, or enter,
+// esc, backspace, tab, space, left, right, up, down, delete, home, end, pageup,
+// pagedown, f1 … f12; modifiers ctrl, shift, alt. A character key needs ctrl or
+// alt, so typing is never taken over.
+//
+// Gestures: hold the right mouse button on the page and draw strokes. A right
+// click without moving opens the page menu; Shift + right click goes to the page.
+
+use import std::env;
+use import std::fs;
+use import gfx::color;
+use import gfx::geom;
+use import gfx::geom::Rect;
+use import gfx::window;
+use import gfx::window::Event;
+use crate::browser::actions;
+use crate::browser::menu;
+use crate::browser::state::Browser;
+use crate::browser::strings;
+use crate::browser::theme;
+use crate::browser::ui;
+
+// A stroke counts once the mouse moved this far (logical px) in one direction.
+const STROKE : f32 = 24.0;
+// Modifiers that take part in a shortcut (Super is left to the desktop).
+const MODS : u32 = 7;
+const NO_SHIFT : u32 = 6;      // MODS without Shift
+
+public struct Binding {
+    public mods : u32,
+    // A special key (window::KEY_*), or 0 and a character.
+    public key : i32,
+    public codepoint : u32,
+    public action : i32,
+    // How the shortcut is written on the shortcuts screen ("Ctrl+Shift+T").
+    public text : str,
+}
+
+public struct Gesture {
+    // Strokes, e.g. "DR" (down, then right).
+    public pattern : str,
+    public action : i32,
+    public text : str,                 // "↓ →"
+}
+
+public struct Keys {
+    public bindings : [Binding],
+    public gestures : [Gesture],
+    // Problems found in the config files, shown on the shortcuts screen.
+    public problems : [str],
+    // The gesture being drawn: whether the right button is held on the page,
+    // the point the current stroke started at, the strokes so far, and the trail.
+    public tracking : bool,
+    public anchor_x : f32,
+    public anchor_y : f32,
+    public strokes : str,
+    public trail_x : [f32],
+    public trail_y : [f32],
+}
+
+public fn new() -> Keys = Keys {
+    bindings: [],
+    gestures: [],
+    problems: [],
+    tracking: false,
+    anchor_x: 0.0,
+    anchor_y: 0.0,
+    strokes: "",
+    trail_x: [],
+    trail_y: [],
+};
+
+fn config_dir() -> str {
+    let home : str = env::var("HOME") ?? "/tmp";
+    let base : str = env::var("XDG_CONFIG_HOME") ?? f"{home}/.config";
+    f"{base}/lumiweb"
+}
+
+public fn shortcuts_file() -> str = f"{config_dir()}/skroty.conf";
+public fn gestures_file() -> str = f"{config_dir()}/gesty.conf";
+
+// Loads the defaults, then the user's files over them.
+public fn load(mut b : Browser) -> unit {
+    let mut k : Keys = new();
+    let defaults : [str] = [
+        "ctrl+t = new-tab",
+        "ctrl+w = close-tab",
+        "ctrl+shift+t = reopen-tab",
+        "ctrl+tab = next-tab",
+        "ctrl+shift+tab = prev-tab",
+        "ctrl+pagedown = next-tab",
+        "ctrl+pageup = prev-tab",
+        "ctrl+l = focus-address",
+        "f6 = focus-address",
+        "ctrl+r = reload",
+        "f5 = reload",
+        "alt+left = back",
+        "alt+right = forward",
+        "ctrl+= = zoom-in",
+        "ctrl++ = zoom-in",
+        "ctrl+- = zoom-out",
+        "ctrl+0 = zoom-reset",
+        "ctrl+h = history",
+        "ctrl+j = downloads",
+        "ctrl+b = pin-sidebar",
+        "f9 = reader",
+        "ctrl+shift+n = add-note",
+        "ctrl+q = quit",
+    ];
+    for i in 0..defaults.len() {
+        add_shortcut_line(k, defaults[i], "");
+    }
+    let gesture_defaults : [str] = ["L = back", "R = forward", "UD = reload", "DR = close-tab", "DU = new-tab",
+        "U = scroll-top", "D = scroll-bottom", "RL = reopen-tab"];
+    for i in 0..gesture_defaults.len() {
+        add_gesture_line(k, gesture_defaults[i], "");
+    }
+
+    let shortcuts : str = fs::read_file(shortcuts_file()) catch { "" };
+    let user_lines : [str] = strings::lines(shortcuts);
+    for i in 0..user_lines.len() {
+        add_shortcut_line(k, user_lines[i], "skroty.conf");
+    }
+    let gestures : str = fs::read_file(gestures_file()) catch { "" };
+    let gesture_lines : [str] = strings::lines(gestures);
+    for i in 0..gesture_lines.len() {
+        add_gesture_line(k, gesture_lines[i], "gesty.conf");
+    }
+    b.keys = k;
+}
+
+// --- config lines ------------------------------------------------------------------------
+
+// "spec = command" without the comment; none for an empty line.
+fn split_line(line : str) -> str? {
+    let text : str = strings::trim(strings::before(line, "#"));
+    if text.len() == 0 {
+        return none;
+    }
+    some(text)
+}
+
+fn add_shortcut_line(mut k : Keys, line : str, file : str) -> unit {
+    let text : str = split_line(line) ?? return;
+    // The spec may itself contain '=' ("ctrl+= = zoom-in"): split at the last one.
+    let mut eq : usize = text.len();
+    let mut i : usize = text.len();
+    while i > 0 {
+        i -= 1;
+        if text[i] == '=' as u8 and i > 0 {
+            eq = i;
+            break;
+        }
+    }
+    if eq >= text.len() {
+        k.problems.push(f"{file}: brak „=” w „{text}”");
+        return;
+    }
+    let spec : str = strings::trim(text[0..eq]);
+    let name : str = strings::trim(text[eq + 1..text.len()]);
+    let mut binding : Binding = parse_spec(spec) ?? {
+        k.problems.push(f"{file}: nieznany klawisz „{spec}”");
+        return;
+    };
+    let action : i32 = actions::by_name(name);
+    if action == actions::NONE and name != "none" {
+        k.problems.push(f"{file}: nieznane polecenie „{name}”");
+        return;
+    }
+    // A user line replaces whatever the same keys did before.
+    let mut kept : [Binding] = [];
+    for j in 0..k.bindings.len() {
+        let old : Binding = k.bindings[j];
+        if not same_keys(old, binding) {
+            kept.push(old);
+        }
+    }
+    k.bindings = kept;
+    if action != actions::NONE {
+        binding.action = action;
+        k.bindings.push(binding);
+    }
+}
+
+fn same_keys(a : Binding, b : Binding) -> bool = a.mods == b.mods and a.key == b.key and a.codepoint == b.codepoint;
+
+// "ctrl+shift+t" → a binding without an action; none if a part is unknown.
+fn parse_spec(spec : str) -> Binding? {
+    let lower : str = strings::lower(spec);
+    let mut key_part : str = lower;
+    let mut mod_part : str = "";
+    if strings::ends_with(lower, "++") {
+        key_part = "+";
+        mod_part = lower[0..lower.len() - 2];
+    } else {
+        let mut i : usize = lower.len();
+        while i > 0 {
+            i -= 1;
+            if lower[i] == '+' as u8 {
+                key_part = lower[i + 1..lower.len()];
+                mod_part = lower[0..i];
+                break;
+            }
+        }
+    }
+    let mut mods : u32 = 0;
+    let mut text : str = "";
+    let parts : [str] = strings::split(mod_part, '+' as u8);
+    for i in 0..parts.len() {
+        let m : str = strings::trim(parts[i]);
+        if m.len() == 0 {
+            continue;
+        }
+        if m == "ctrl" or m == "control" {
+            mods = mods | window::MOD_CTRL;
+        } elif m == "shift" {
+            mods = mods | window::MOD_SHIFT;
+        } elif m == "alt" {
+            mods = mods | window::MOD_ALT;
+        } else {
+            return none;
+        }
+    }
+    if mods & window::MOD_CTRL != 0 { text = "Ctrl+"; }
+    if mods & window::MOD_ALT != 0 { text = f"{text}Alt+"; }
+    if mods & window::MOD_SHIFT != 0 { text = f"{text}Shift+"; }
+
+    let key : i32 = special_key(key_part);
+    if key != 0 {
+        return some(Binding { mods, key, codepoint: 0, action: 0, text: f"{text}{key_title(key_part)}" });
+    }
+    if key_part.len() == 0 or key_part.len() > 4 {
+        return none;
+    }
+    // One character (UTF-8: up to 4 bytes); it needs Ctrl or Alt.
+    if mods & (window::MOD_CTRL | window::MOD_ALT) == 0 {
+        return none;
+    }
+    let cp : u32 = first_codepoint(key_part);
+    let shown : str = if cp >= 'a' as u32 and cp <= 'z' as u32 { f"{(cp - 32) as u8 as char}" } else { key_part };
+    some(Binding { mods, key: 0, codepoint: cp, action: 0, text: f"{text}{shown}" })
+}
+
+fn first_codepoint(text : str) -> u32 {
+    let c : u32 = text[0] as u32;
+    if c < 0x80 or text.len() == 1 {
+        return c;
+    }
+    let mut cp : u32 = 0;
+    let mut extra : usize = 0;
+    if c >= 0xf0 { cp = c & 0x07; extra = 3; }
+    elif c >= 0xe0 { cp = c & 0x0f; extra = 2; }
+    else { cp = c & 0x1f; extra = 1; }
+    let mut i : usize = 1;
+    while i <= extra and i < text.len() {
+        cp = (cp << 6) | (text[i] as u32 & 0x3f);
+        i += 1;
+    }
+    cp
+}
+
+fn special_key(name : str) -> i32 {
+    if name == "enter" or name == "return" { return window::KEY_ENTER; }
+    if name == "esc" or name == "escape" { return window::KEY_ESCAPE; }
+    if name == "backspace" { return window::KEY_BACKSPACE; }
+    if name == "tab" { return window::KEY_TAB; }
+    if name == "space" { return window::KEY_SPACE; }
+    if name == "left" { return window::KEY_ARROW_LEFT; }
+    if name == "right" { return window::KEY_ARROW_RIGHT; }
+    if name == "up" { return window::KEY_ARROW_UP; }
+    if name == "down" { return window::KEY_ARROW_DOWN; }
+    if name == "delete" or name == "del" { return window::KEY_DELETE; }
+    if name == "home" { return window::KEY_HOME; }
+    if name == "end" { return window::KEY_END; }
+    if name == "pageup" { return window::KEY_PAGE_UP; }
+    if name == "pagedown" { return window::KEY_PAGE_DOWN; }
+    if name.len() >= 2 and name.len() <= 3 and name[0] == 'f' as u8 {
+        let n : i64 = strings::parse_int(name[1..name.len()]) ?? 0;
+        if n >= 1 and n <= 12 {
+            return window::KEY_F1 + n as i32 - 1;
+        }
+    }
+    0
+}
+
+// How a special key is written for people.
+fn key_title(name : str) -> str {
+    if name == "left" { return "←"; }
+    if name == "right" { return "→"; }
+    if name == "up" { return "↑"; }
+    if name == "down" { return "↓"; }
+    if name == "pageup" { return "PgUp"; }
+    if name == "pagedown" { return "PgDn"; }
+    if name == "esc" or name == "escape" { return "Esc"; }
+    if name == "return" { return "Enter"; }
+    if name == "del" { return "Delete"; }
+    if name[0] == 'f' as u8 and name.len() <= 3 { return f"F{name[1..name.len()]}"; }
+    // enter, tab, space, home… with a capital letter.
+    f"{(name[0] - 32) as char}{name[1..name.len()]}"
+}
+
+fn add_gesture_line(mut k : Keys, line : str, file : str) -> unit {
+    let text : str = split_line(line) ?? return;
+    let pattern : str = strings::trim(strings::before(text, "="));
+    let name : str = strings::trim(strings::after(text, "="));
+    let mut shown : str = "";
+    for i in 0..pattern.len() {
+        let arrow : str = arrow_of(pattern[i]);
+        if arrow.len() == 0 {
+            k.problems.push(f"{file}: gest „{pattern}” może mieć tylko litery L, R, U, D");
+            return;
+        }
+        shown = if shown.len() == 0 { arrow } else { f"{shown} {arrow}" };
+    }
+    if pattern.len() == 0 {
+        k.problems.push(f"{file}: pusty gest w „{text}”");
+        return;
+    }
+    let action : i32 = actions::by_name(name);
+    if action == actions::NONE and name != "none" {
+        k.problems.push(f"{file}: nieznane polecenie „{name}”");
+        return;
+    }
+    let mut kept : [Gesture] = [];
+    for j in 0..k.gestures.len() {
+        let old : Gesture = k.gestures[j];
+        if old.pattern != pattern {
+            kept.push(old);
+        }
+    }
+    k.gestures = kept;
+    if action != actions::NONE {
+        k.gestures.push(Gesture { pattern, action, text: shown });
+    }
+}
+
+fn arrow_of(c : u8) -> str {
+    if c == 'L' as u8 { return "←"; }
+    if c == 'R' as u8 { return "→"; }
+    if c == 'U' as u8 { return "↑"; }
+    if c == 'D' as u8 { return "↓"; }
+    ""
+}
+
+// --- shortcuts ---------------------------------------------------------------------------
+
+// A key went down: runs its command if it has one (true = the key was used).
+public fn shortcut(mut b : Browser, e : Event) -> bool {
+    if e.kind != window::KEY_DOWN {
+        return false;
+    }
+    let mods : u32 = e.mods & MODS;
+    for i in 0..b.keys.bindings.len() {
+        let k : Binding = b.keys.bindings[i];
+        let hit : bool = if k.key != 0 { e.key == k.key and mods == k.mods }
+            // Characters such as '+' need Shift on many layouts: Shift is ignored for them.
+            elif is_letter(k.codepoint) { e.codepoint == k.codepoint and mods == k.mods }
+            else { e.codepoint == k.codepoint and (mods & NO_SHIFT) == (k.mods & NO_SHIFT) };
+        if hit {
+            actions::run(b, k.action, -1);
+            return true;
+        }
+    }
+    false
+}
+
+fn is_letter(cp : u32) -> bool = cp >= 'a' as u32 and cp <= 'z' as u32;
+
+// --- gestures ----------------------------------------------------------------------------
+
+// The right button went down on the page.
+public fn gesture_start(mut b : Browser, x : f32, y : f32) -> unit {
+    b.keys.tracking = true;
+    b.keys.anchor_x = x;
+    b.keys.anchor_y = y;
+    b.keys.strokes = "";
+    b.keys.trail_x = [x];
+    b.keys.trail_y = [y];
+}
+
+public fn gesture_move(mut b : Browser, x : f32, y : f32) -> unit {
+    if not b.keys.tracking {
+        return;
+    }
+    b.keys.trail_x.push(x);
+    b.keys.trail_y.push(y);
+    let dx : f32 = x - b.keys.anchor_x;
+    let dy : f32 = y - b.keys.anchor_y;
+    let ax : f32 = if dx < 0.0 { -dx } else { dx };
+    let ay : f32 = if dy < 0.0 { -dy } else { dy };
+    if ax < STROKE and ay < STROKE {
+        return;
+    }
+    let dir : str = if ax >= ay { if dx < 0.0 { "L" } else { "R" } } else { if dy < 0.0 { "U" } else { "D" } };
+    let strokes : str = b.keys.strokes;
+    // The same direction again continues the stroke.
+    if strokes.len() == 0 or strokes[strokes.len() - 1..strokes.len()] != dir {
+        if strokes.len() < 8 {
+            b.keys.strokes = f"{strokes}{dir}";
+        }
+    }
+    b.keys.anchor_x = x;
+    b.keys.anchor_y = y;
+    b.dirty = true;
+}
+
+// The right button came up: run the gesture, or open the page menu after a plain click.
+public fn gesture_end(mut b : Browser) -> unit {
+    if not b.keys.tracking {
+        return;
+    }
+    b.keys.tracking = false;
+    b.keys.trail_x = [];
+    b.keys.trail_y = [];
+    let strokes : str = b.keys.strokes;
+    b.dirty = true;
+    if strokes.len() == 0 {
+        menu::open_for(b, menu::MENU_PAGE, 0);
+        return;
+    }
+    let action : i32 = gesture_action(b, strokes);
+    if action != actions::NONE {
+        actions::run(b, action, -1);
+    }
+}
+
+fn gesture_action(b : Browser, strokes : str) -> i32 {
+    for i in 0..b.keys.gestures.len() {
+        if b.keys.gestures[i].pattern == strokes {
+            return b.keys.gestures[i].action;
+        }
+    }
+    actions::NONE
+}
+
+// The trail of the gesture being drawn and what it will do.
+public fn draw_trail(mut b : Browser) -> unit {
+    let n : usize = b.keys.trail_x.len();
+    if not b.keys.tracking or b.keys.strokes.len() == 0 or n < 2 {
+        return;
+    }
+    for i in 1..n {
+        let x0 : f32 = b.keys.trail_x[i - 1];
+        let y0 : f32 = b.keys.trail_y[i - 1];
+        let x1 : f32 = b.keys.trail_x[i];
+        let y1 : f32 = b.keys.trail_y[i];
+        b.canvas.line(x0, y0, x1, y1, 3.0, color::faded(theme::accent(), 0.8));
+    }
+    let strokes : str = b.keys.strokes;
+    let action : i32 = gesture_action(b, strokes);
+    let label : str = if action == actions::NONE { "—" } else { actions::label(action) };
+    let size : f32 = theme::SMALL_FONT_SIZE + 1.0;
+    let w : f32 = ui::text_width(b, label, size) + 24.0;
+    let x : f32 = b.keys.trail_x[n - 1] + 16.0;
+    let y : f32 = b.keys.trail_y[n - 1] + 12.0;
+    let r : Rect = geom::rect(x, y, w, 28.0);
+    ui::panel(b, r);
+    ui::label(b, r.inset(12.0), label, size, theme::text());
+}
+
+// --- the screen (lumi://skroty) ------------------------------------------------------------
+
+public fn draw(mut b : Browser, column : Rect, top : f32) -> f32 {
+    let x : f32 = column.x;
+    let mut y : f32 = top + 24.0;
+    ui::heading(b, x, y, "Skróty klawiszowe");
+    y += 16.0;
+    let size : f32 = theme::FONT_SIZE;
+    for i in 0..b.keys.bindings.len() {
+        let k : Binding = b.keys.bindings[i];
+        y = entry(b, column, y, k.text, actions::label(k.action));
+    }
+    y += 28.0;
+    ui::heading(b, x, y, "Gesty myszy");
+    y += 10.0;
+    let hint : str = "Przytrzymaj prawy przycisk na stronie i narysuj kreski. Shift + prawy przycisk to menu strony.";
+    b.canvas.text(theme::FONT_UI, hint, x, y + 16.0, theme::SMALL_FONT_SIZE, theme::text_dim());
+    y += 26.0;
+    for i in 0..b.keys.gestures.len() {
+        let g : Gesture = b.keys.gestures[i];
+        y = entry(b, column, y, g.text, actions::label(g.action));
+    }
+    y += 28.0;
+    ui::heading(b, x, y, "Własne ustawienia");
+    y += 26.0;
+    let files : [str] = [f"Skróty: {shortcuts_file()}   (np. ctrl+shift+t = reopen-tab)",
+        f"Gesty: {gestures_file()}   (np. DR = close-tab)", "Zmiany działają po ponownym uruchomieniu."];
+    for i in 0..files.len() {
+        b.canvas.text(theme::FONT_UI, files[i], x, y, theme::SMALL_FONT_SIZE + 1.0, theme::text_dim());
+        y += 22.0;
+    }
+    for i in 0..b.keys.problems.len() {
+        let p : str = b.keys.problems[i];
+        b.canvas.text(theme::FONT_UI, p, x, y, theme::SMALL_FONT_SIZE + 1.0, theme::warning());
+        y += 22.0;
+    }
+    y + size
+}
+
+// One row: the keys in a chip on the left, the command on the right of it.
+fn entry(mut b : Browser, column : Rect, y : f32, keys : str, what : str) -> f32 {
+    let r : Rect = geom::rect(column.x, y, column.w, 30.0);
+    let chip_w : f32 = geom::max_f(ui::text_width(b, keys, theme::SMALL_FONT_SIZE) + 18.0, 60.0);
+    let chip : Rect = geom::rect(r.x, r.y + 4.0, chip_w, 22.0);
+    b.canvas.fill_bordered(chip, 6.0, theme::surface_hover(), 1.0, theme::border());
+    ui::label_centered(b, chip, keys, theme::SMALL_FONT_SIZE, theme::text());
+    ui::label(b, geom::rect(r.x + 180.0, r.y, r.w - 180.0, r.h), what, theme::FONT_SIZE, theme::text());
+    y + 32.0
+}

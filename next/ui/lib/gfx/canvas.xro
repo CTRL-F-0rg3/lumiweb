@@ -17,6 +17,7 @@
 use import lumigfx;
 use import gfx::color;
 use import gfx::color::Color;
+use import gfx::color::Stop;
 use import gfx::geom;
 use import gfx::geom::Rect;
 use import gfx::shader;
@@ -134,6 +135,30 @@ impl Canvas {
     // Draw it before the shape itself.
     public fn shadow(mut self, r : Rect, radius : f32, blur : f32, c : Color) -> unit {
         self.shape(r, radius, c, 0.0, color::transparent(), blur);
+    }
+
+    // Rounded rectangle filled with a gradient from left to right, like CSS
+    // `linear-gradient(90deg, …)`; `stops` as in gfx::color (sorted by `at`).
+    public fn gradient(mut self, r : Rect, radius : f32, stops : [Stop]) -> unit {
+        if not self.drawing or stops.len() == 0 or r.w <= 0.0 {
+            return;
+        }
+        let half : f32 = r.w / 2.0;
+        let edge : f32 = half + EDGE_PAD;
+        // Band edges: the padded left end, every stop inside the rectangle, the padded right end.
+        let mut x0 : f32 = -edge;
+        let mut c0 : Color = color::sample(stops, 0.0);
+        for s in stops {
+            if s.at > 0.0 and s.at < 1.0 {
+                let x1 : f32 = -half + s.at * r.w;
+                if x1 > x0 {
+                    self.band(r, radius, x0, x1, c0, s.color);
+                    x0 = x1;
+                    c0 = s.color;
+                }
+            }
+        }
+        self.band(r, radius, x0, edge, c0, color::sample(stops, 1.0));
     }
 
     public fn circle(mut self, cx : f32, cy : f32, radius : f32, c : Color) -> unit {
@@ -317,18 +342,50 @@ impl Canvas {
         for i in order {
             let px : f32 = cx + ax * lx[i] - ay * ly[i];
             let py : f32 = cy + ay * lx[i] + ax * ly[i];
-            unsafe {
-                let p : *f32 = (self.vertices + self.used) as *f32;
-                p[0] = px; p[1] = py;
-                p[2] = us[i]; p[3] = vs[i];
-                p[4] = lx[i]; p[5] = ly[i];
-                p[6] = half_w; p[7] = half_h; p[8] = radius; p[9] = border_width;
-                p[10] = f.r; p[11] = f.g; p[12] = f.b; p[13] = f.a;
-                p[14] = b.r; p[15] = b.g; p[16] = b.b; p[17] = b.a;
-                p[18] = mode; p[19] = blur; p[20] = 0.0; p[21] = 0.0;
-            }
-            self.used += VERTEX_BYTES;
+            self.vertex(px, py, us[i], vs[i], lx[i], ly[i], half_w, half_h, radius, border_width, f, b, mode, blur);
         }
+    }
+
+    // One part of a horizontal gradient: the slice of the rounded rectangle `r` between
+    // local x0 and x1 (relative to its centre), coloured c0 at x0 and c1 at x1.
+    // The shader blends vertex colours, and the shape's edge still comes from the
+    // distance to the whole rectangle, so the slices join without a seam.
+    fn band(mut self, r : Rect, radius : f32, x0 : f32, x1 : f32, c0 : Color, c1 : Color) -> unit {
+        if self.used + 6 * VERTEX_BYTES > BATCH_BYTES {
+            self.flush();
+        }
+        let cx : f32 = r.center_x();
+        let cy : f32 = r.center_y();
+        let hw : f32 = r.w / 2.0;
+        let hh : f32 = r.h / 2.0;
+        let ey : f32 = hh + EDGE_PAD;
+        let a : Color = premultiply(c0);
+        let z : Color = premultiply(c1);
+        let none : Color = color::transparent();
+        let lx : [f32; 4] = [x0, x1, x1, x0];
+        let ly : [f32; 4] = [-ey, -ey, ey, ey];
+        let order : [usize; 6] = [0, 1, 2, 0, 2, 3];
+        for i in order {
+            let c : Color = if i == 0 or i == 3 { a } else { z };
+            self.vertex(cx + lx[i], cy + ly[i], 0.0, 0.0, lx[i], ly[i], hw, hh, radius, 0.0, c, none, shader::MODE_SHAPE, 0.0);
+        }
+    }
+
+    // Writes one vertex in the layout gfx::shader describes. Colours are premultiplied.
+    fn vertex(mut self, px : f32, py : f32, u : f32, v : f32, lx : f32, ly : f32,
+              half_w : f32, half_h : f32, radius : f32, border_width : f32,
+              f : Color, b : Color, mode : f32, blur : f32) -> unit {
+        unsafe {
+            let p : *f32 = (self.vertices + self.used) as *f32;
+            p[0] = px; p[1] = py;
+            p[2] = u; p[3] = v;
+            p[4] = lx; p[5] = ly;
+            p[6] = half_w; p[7] = half_h; p[8] = radius; p[9] = border_width;
+            p[10] = f.r; p[11] = f.g; p[12] = f.b; p[13] = f.a;
+            p[14] = b.r; p[15] = b.g; p[16] = b.b; p[17] = b.a;
+            p[18] = mode; p[19] = blur; p[20] = 0.0; p[21] = 0.0;
+        }
+        self.used += VERTEX_BYTES;
     }
 }
 

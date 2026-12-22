@@ -22,3 +22,20 @@ dpi = "0.1"
 euclid = "0.22"
 url = "2"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+# Types of Servo's public API that it does not re-export (protocol handlers, requests).
+http = "1"
+content-security-policy = "0.9"
+# Firefox extensions, engine-independent part (also the built-in blocker's rules).
+lumi-webext = { path = "../webext" }
+# Per-site settings, shared with the patched servo-script.
+lumi-sitepolicy = { path = "../sitepolicy" }
+# Cookie type of Servo's SiteDataManager (cookie rules, src/sitedata.rs).
+cookie = "0.18"
+# The GL API of a view's rendering context (to report which GPU renders, LUMIWEB_PERF).
+glow = "0.17"
+# Fetches the blocker's filter lists.
+ureq = { version = "2", default-features = false, features = ["tls"] }
+
+# Local fixes to Servo crates; each patch is described in ../patches/README.md.
+[patch.crates-io]
+servo-script = { path = "../patches/servo-script" }

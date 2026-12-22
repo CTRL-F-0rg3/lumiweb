@@ -1,0 +1,351 @@
+// browser::cookies — cookies and site data with expiry and cleanup rules
+// (lumi://ciasteczka).
+//
+// The engine lists the sites keeping data (cookies, localStorage, sessionStorage)
+// and can remove it or shorten cookies (web::site_data…, native/engine-servo/src/
+// sitedata.rs). On top of that, LumiWeb applies rules:
+//
+//   - each site can have a rule (site setting RULE_KEY, stored with the other
+//     per-site settings): keep (no limits), until the browser closes, or remove
+//     as soon as no tab shows the site,
+//   - every other site's cookies live at most "cookie_max" days (setting), however
+//     long the site asked for,
+//   - data of sites not visited for "cookie_unused" days is removed; sites never
+//     visited directly (trackers that set cookies from other pages) count as unused.
+//
+// Rules run at start-up, every CLEAN_EVERY seconds, and on quit. A site shown in
+// a tab is never cleaned while it is open.
+
+use import gfx::color;
+use import gfx::geom;
+use import gfx::geom::Rect;
+use import gfx::window;
+use crate::browser::actions;
+use crate::browser::db;
+use crate::browser::state::Browser;
+use crate::browser::strings;
+use crate::browser::tab::Tab;
+use crate::browser::theme;
+use crate::browser::ui;
+use crate::browser::web;
+
+// The per-site setting holding a site's rule.
+public const RULE_KEY : str = "cookies";
+public const RULE_DEFAULT : i64 = 0;
+public const RULE_KEEP : i64 = 1;
+public const RULE_SESSION : i64 = 2;     // removed when the browser closes
+public const RULE_NEVER : i64 = 3;       // removed once no tab shows the site
+
+const CLEAN_EVERY : f64 = 600.0;
+const DAY : i64 = 86400;
+const ROW_H : f32 = 56.0;
+
+public fn rule_label(rule : i64) -> str {
+    if rule == RULE_KEEP { return "zachowuj"; }
+    if rule == RULE_SESSION { return "do zamknięcia przeglądarki"; }
+    if rule == RULE_NEVER { return "usuwaj po wyjściu ze strony"; }
+    "domyślnie"
+}
+
+fn rule_options() -> [str] = ["Domyślnie", "Zachowuj", "Do zamknięcia", "Usuwaj"];
+fn max_labels() -> [str] = ["Bez limitu", "7 dni", "30 dni", "90 dni"];
+fn unused_labels() -> [str] = ["Nigdy", "30 dni", "90 dni", "rok"];
+
+fn max_days(index : i64) -> i64 {
+    if index == 1 { return 7; }
+    if index == 2 { return 30; }
+    if index == 3 { return 90; }
+    0
+}
+
+fn unused_days(index : i64) -> i64 {
+    if index == 1 { return 30; }
+    if index == 2 { return 90; }
+    if index == 3 { return 365; }
+    0
+}
+
+public struct Site {
+    public name : str,
+    public types : u32,
+    public rule : i64,
+    public detail : str,             // "ciasteczka, localStorage · ostatnio 2026-12-20 10:00"
+}
+
+public struct Cookie {
+    public name : str,
+    public detail : str,             // domain, path, expiry, flags
+    public value : str,
+}
+
+public struct Cookies {
+    public sites : [Site],
+    // The site whose cookies are listed under it ("" = none) and those cookies.
+    public expanded : str,
+    public list : [Cookie],
+    public max_index : i64,
+    public unused_index : i64,
+    public cleaned_at : f64,
+}
+
+public fn new() -> Cookies = Cookies { sites: [], expanded: "", list: [], max_index: 3, unused_index: 0, cleaned_at: 0.0 };
+
+public fn load(mut b : Browser) -> unit {
+    b.cookies.max_index = db::setting("cookie_max", 3);
+    b.cookies.unused_index = db::setting("cookie_unused", 0);
+    b.cookies.cleaned_at = window::time();
+}
+
+// --- the rules ----------------------------------------------------------------------------
+
+// Is `site` (or a subdomain) shown in a tab?
+fn is_open(b : Browser, site : str) -> bool {
+    let dotted : str = f".{site}";
+    for i in 0..b.tabs.len() {
+        let t : Tab = b.tabs[i];
+        if t.is_web() and t.url.len() > 0 {
+            let d : str = db::domain(t.url);
+            if d == site or strings::ends_with(d, dotted) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Applies the rules to every site with data. `closing`: the browser is quitting
+// (or starting, which also covers a quit that never happened). Returns how many
+// sites had data removed or cookies shortened.
+public fn clean(mut b : Browser, closing : bool) -> i64 {
+    let max_seconds : i64 = max_days(b.cookies.max_index) * DAY;
+    let unused : i64 = unused_days(b.cookies.unused_index) * DAY;
+    let now : i64 = db::now();
+    let lines : [str] = strings::lines(web::site_data());
+    let mut touched : i64 = 0;
+    for k in 0..lines.len() {
+        let site : str = strings::before(lines[k], "\t");
+        if site.len() == 0 {
+            continue;
+        }
+        let rule : i64 = db::site_get(site, RULE_KEY);
+        if rule == RULE_KEEP {
+            continue;
+        }
+        let open : bool = not closing and is_open(b, site);
+        if open {
+            if max_seconds > 0 and web::limit_cookies(site, max_seconds) > 0 {
+                touched += 1;
+            }
+            continue;
+        }
+        let mut remove : bool = rule == RULE_NEVER or (rule == RULE_SESSION and closing);
+        if not remove and unused > 0 {
+            let last : i64 = db::history_last_visit(site);
+            remove = last == 0 or now - last > unused;
+        }
+        if remove {
+            web::clear_site_data(site, web::DATA_ALL);
+            touched += 1;
+        } elif max_seconds > 0 and web::limit_cookies(site, max_seconds) > 0 {
+            touched += 1;
+        }
+    }
+    b.cookies.cleaned_at = window::time();
+    touched
+}
+
+// Each loop turn: the rules now and then.
+public fn tick(mut b : Browser) -> unit {
+    if window::time() - b.cookies.cleaned_at >= CLEAN_EVERY {
+        clean(b, false);
+    }
+}
+
+// --- commands ---------------------------------------------------------------------------------
+
+public fn clean_now(mut b : Browser) -> unit {
+    let n : i64 = clean(b, false);
+    b.show_toast(if n == 0 { "Nic do sprzątnięcia: wszystkie dane spełniają reguły." }
+        else { f"Zastosowano reguły do stron: {n}" });
+    refresh(b);
+}
+
+public fn set_max(mut b : Browser, index : i64) -> unit {
+    b.cookies.max_index = index;
+    db::set_setting("cookie_max", index);
+}
+
+public fn set_unused(mut b : Browser, index : i64) -> unit {
+    b.cookies.unused_index = index;
+    db::set_setting("cookie_unused", index);
+}
+
+// Rule `rule` for the site in row `row`.
+public fn set_rule(mut b : Browser, row : i64, rule : i64) -> unit {
+    if row < 0 or row as usize >= b.cookies.sites.len() {
+        return;
+    }
+    let site : str = b.cookies.sites[row as usize].name;
+    db::site_set(site, RULE_KEY, rule);
+    b.cookies.sites[row as usize].rule = rule;
+}
+
+public fn clear_row(mut b : Browser, row : i64) -> unit {
+    if row < 0 or row as usize >= b.cookies.sites.len() {
+        return;
+    }
+    let site : str = b.cookies.sites[row as usize].name;
+    web::clear_site_data(site, web::DATA_ALL);
+    b.show_toast(f"Usunięto dane strony {site}");
+    refresh(b);
+}
+
+// Shows or hides the cookies of the site in row `row`.
+public fn toggle_row(mut b : Browser, row : i64) -> unit {
+    if row < 0 or row as usize >= b.cookies.sites.len() {
+        return;
+    }
+    let site : str = b.cookies.sites[row as usize].name;
+    if b.cookies.expanded == site {
+        b.cookies.expanded = "";
+        b.cookies.list = [];
+        return;
+    }
+    b.cookies.expanded = site;
+    let lines : [str] = strings::lines(web::cookies(site));
+    let mut list : [Cookie] = [];
+    for k in 0..lines.len() {
+        let f : [str] = strings::split(lines[k], '\t' as u8);
+        if f.len() < 6 {
+            continue;
+        }
+        let expires : i64 = strings::parse_int(f[3]) ?? 0;
+        let flags : i64 = strings::parse_int(f[4]) ?? 0;
+        let when : str = if expires == 0 { "do zamknięcia" } else { f"do {db::format_time(expires)}" };
+        let secure : str = if flags & 1 != 0 { " · Secure" } else { "" };
+        let http : str = if flags & 2 != 0 { " · HttpOnly" } else { "" };
+        list.push(Cookie { name: f[0], detail: f"{f[1]}{f[2]} · {when}{secure}{http}", value: f[5] });
+    }
+    b.cookies.list = list;
+}
+
+// --- the screen -------------------------------------------------------------------------------
+
+public fn refresh(mut b : Browser) -> unit {
+    let lines : [str] = strings::lines(web::site_data());
+    let mut sites : [Site] = [];
+    let mut still_there : bool = false;
+    for k in 0..lines.len() {
+        let name : str = strings::before(lines[k], "\t");
+        if name.len() == 0 {
+            continue;
+        }
+        let types : u32 = (strings::parse_int(strings::after(lines[k], "\t")) ?? 0) as u32;
+        let last : i64 = db::history_last_visit(name);
+        let visited : str = if last == 0 { "nie odwiedzana bezpośrednio" } else { f"ostatnio {db::format_time(last)}" };
+        sites.push(Site { name, types, rule: db::site_get(name, RULE_KEY), detail: f"{types_text(types)} · {visited}" });
+        if name == b.cookies.expanded {
+            still_there = true;
+        }
+    }
+    b.cookies.sites = sites;
+    if not still_there {
+        b.cookies.expanded = "";
+        b.cookies.list = [];
+    }
+    b.dirty = true;
+}
+
+fn types_text(types : u32) -> str {
+    let c : bool = types & web::DATA_COOKIES != 0;
+    let l : bool = types & web::DATA_LOCAL != 0;
+    let s : bool = types & web::DATA_SESSION != 0;
+    if c and l and s { return "ciasteczka, localStorage, sessionStorage"; }
+    if c and l { return "ciasteczka, localStorage"; }
+    if c and s { return "ciasteczka, sessionStorage"; }
+    if l and s { return "localStorage, sessionStorage"; }
+    if c { return "ciasteczka"; }
+    if l { return "localStorage"; }
+    if s { return "sessionStorage"; }
+    "dane"
+}
+
+public fn draw(mut b : Browser, column : Rect, top : f32) -> f32 {
+    let x : f32 = column.x;
+    let w : f32 = column.w;
+    let mut y : f32 = top + 22.0;
+    ui::heading(b, x, y, "Ciasteczka i dane stron");
+    y += 26.0;
+
+    let seg_x : f32 = x + 250.0;
+    let seg_w : f32 = geom::min_f(380.0, w - 250.0);
+    ui::label(b, geom::rect(x, y, 240.0, 28.0), "Ciasteczka żyją najwyżej", theme::FONT_SIZE, theme::text());
+    let max_index : usize = b.cookies.max_index as usize;
+    ui::segments(b, geom::rect(seg_x, y, seg_w, 28.0), max_labels(), max_index, actions::COOKIE_MAX, 0);
+    y += 38.0;
+    ui::label(b, geom::rect(x, y, 240.0, 28.0), "Usuń dane stron nieodwiedzanych od", theme::FONT_SIZE, theme::text());
+    let unused_index : usize = b.cookies.unused_index as usize;
+    ui::segments(b, geom::rect(seg_x, y, seg_w, 28.0), unused_labels(), unused_index, actions::COOKIE_UNUSED, 0);
+    y += 34.0;
+    b.canvas.text(theme::FONT_UI, "Reguły działają przy starcie, co 10 minut i przy zamykaniu. Strony otwarte w kartach nie są czyszczone.",
+        x, y + 12.0, theme::SMALL_FONT_SIZE, theme::text_dim());
+    y += 26.0;
+    let clean_label : str = "Zastosuj reguły teraz";
+    let cw : f32 = ui::button_width(b, clean_label);
+    ui::button(b, geom::rect(x, y, cw, 30.0), clean_label, actions::COOKIE_CLEAN, 0, true);
+    y += 50.0;
+
+    let count : usize = b.cookies.sites.len();
+    if count == 0 {
+        b.canvas.text(theme::FONT_UI, "Żadna strona nie przechowuje teraz danych.", x, y + 10.0, theme::FONT_SIZE, theme::text_dim());
+        return y + 30.0;
+    }
+    let expanded : str = b.cookies.expanded;
+    let visible : Rect = b.content_rect();
+    for k in 0..count {
+        let site : Site = b.cookies.sites[k];
+        if y + ROW_H >= visible.y and y <= visible.bottom() {
+            draw_row(b, k, site, geom::rect(x - 10.0, y, w + 20.0, ROW_H - 6.0));
+        }
+        y += ROW_H;
+        if site.name == expanded {
+            y = draw_cookies(b, x + 14.0, y, w - 14.0);
+        }
+    }
+    y
+}
+
+fn draw_row(mut b : Browser, k : usize, site : Site, r : Rect) -> unit {
+    let arg : i64 = k as i64;
+    ui::row(b, r, actions::COOKIE_EXPAND, arg, 0);
+    let x : f32 = r.x + 12.0;
+    let clear_w : f32 = ui::button_width(b, "Usuń dane");
+    let seg_w : f32 = 330.0;
+    let text_w : f32 = r.w - 24.0 - seg_w - clear_w - 20.0;
+    ui::label(b, geom::rect(x, r.y + 5.0, text_w, 22.0), site.name, theme::FONT_SIZE, theme::text());
+    ui::label(b, geom::rect(x, r.y + 26.0, text_w, 18.0), site.detail, theme::SMALL_FONT_SIZE, theme::text_dim());
+    let by : f32 = r.y + (r.h - 28.0) / 2.0;
+    let bx : f32 = r.right() - 12.0 - clear_w;
+    ui::button(b, geom::rect(bx, by, clear_w, 28.0), "Usuń dane", actions::COOKIE_CLEAR, arg, false);
+    ui::segments(b, geom::rect(bx - 10.0 - seg_w, by, seg_w, 28.0), rule_options(), site.rule as usize,
+        actions::COOKIE_RULE, actions::pack(arg, 0));
+}
+
+fn draw_cookies(mut b : Browser, x : f32, top : f32, w : f32) -> f32 {
+    let mut y : f32 = top;
+    let n : usize = b.cookies.list.len();
+    if n == 0 {
+        b.canvas.text(theme::FONT_UI, "Brak ciasteczek (strona trzyma tylko inne dane).", x, y + 14.0, theme::SMALL_FONT_SIZE, theme::text_dim());
+        return y + 30.0;
+    }
+    b.canvas.fill(geom::rect(x - 6.0, y, w, 22.0 * n as f32 + 12.0), 8.0, color::faded(theme::surface_hover(), 0.6));
+    y += 6.0;
+    for k in 0..n {
+        let c : Cookie = b.cookies.list[k];
+        ui::label(b, geom::rect(x + 4.0, y, 180.0, 22.0), c.name, theme::SMALL_FONT_SIZE, theme::text());
+        ui::label(b, geom::rect(x + 190.0, y, w * 0.45, 22.0), c.detail, theme::SMALL_FONT_SIZE, theme::text_dim());
+        ui::label(b, geom::rect(x + 200.0 + w * 0.45, y, w * 0.55 - 220.0, 22.0), c.value, theme::SMALL_FONT_SIZE, theme::text_dim());
+        y += 22.0;
+    }
+    y + 16.0
+}

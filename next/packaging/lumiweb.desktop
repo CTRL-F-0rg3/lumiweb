@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=LumiWeb
+GenericName=Przeglądarka internetowa
+GenericName[en]=Web Browser
+Comment=Przeglądarka LumiWeb
+Exec=lumiweb %u
+Icon=lumiweb
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+StartupNotify=true
+StartupWMClass=lumiweb

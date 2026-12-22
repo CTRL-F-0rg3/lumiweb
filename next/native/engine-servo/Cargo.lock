@@ -322,7 +322,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tungstenite",
- "webpki-roots",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -2188,7 +2188,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2878,7 +2878,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -3900,11 +3900,32 @@ version = "0.1.0"
 name = "lumi-engine-servo"
 version = "0.1.0"
 dependencies = [
+ "content-security-policy",
+ "cookie 0.18.4",
  "dpi",
  "euclid",
+ "glow",
+ "http",
  "lumi-engine-common",
+ "lumi-sitepolicy",
+ "lumi-webext",
  "rustls",
  "servo",
+ "ureq",
+ "url",
+]
+
+[[package]]
+name = "lumi-sitepolicy"
+version = "0.1.0"
+
+[[package]]
+name = "lumi-webext"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
  "url",
 ]
 
@@ -5721,6 +5742,7 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -7090,7 +7112,7 @@ dependencies = [
  "url",
  "uuid",
  "walkdir",
- "webpki-roots",
+ "webpki-roots 1.0.12",
  "webrender_api",
 ]
 
@@ -7267,8 +7289,6 @@ dependencies = [
 [[package]]
 name = "servo-script"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fc8f877264cb7ff9371003223bbca36fee826d06a0c5937c930af57f3c95208"
 dependencies = [
  "accesskit",
  "app_units",
@@ -7303,6 +7323,7 @@ dependencies = [
  "keyboard-types",
  "libc",
  "log",
+ "lumi-sitepolicy",
  "malloc_size_of_derive",
  "markup5ever",
  "mime",
@@ -8916,6 +8937,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
+name = "ureq"
+version = "2.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02d1a66277ed75f640d608235660df48c8e3c19f3b4edb6a263315626cc3c01d"
+dependencies = [
+ "base64 0.22.1",
+ "log",
+ "once_cell",
+ "rustls",
+ "rustls-pki-types",
+ "url",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
 name = "url"
 version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9310,6 +9346,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
 dependencies = [
  "rustls-pki-types",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "0.26.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
+dependencies = [
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

@@ -8,9 +8,17 @@
 //! Servo talks to us through a `WebViewDelegate`; the delegate only translates its
 //! callbacks into `lw_*` events, so all the UI logic stays in xore.
 
+mod blocker;
+mod compat;
 mod delegate;
+mod downloads;
+mod extensions;
+mod features;
 mod input;
 mod scheme;
+mod logins;
+mod readback;
+mod sitedata;
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -19,7 +27,7 @@ use dpi::PhysicalSize;
 use euclid::Scale;
 use lumi_engine_common::{export_engine, Engine, Events, Pixels, Waker};
 use servo::{
-    DeviceIntRect, EventLoopWaker, InputEvent, JSValue, Opts, RenderingContext, Servo, ServoBuilder,
+    EventLoopWaker, InputEvent, JSValue, Opts, RenderingContext, Servo, ServoBuilder,
     SoftwareRenderingContext, WebView, WebViewBuilder,
 };
 
@@ -46,10 +54,8 @@ pub(crate) struct View {
     webview: Option<WebView>,
     context: Rc<SoftwareRenderingContext>,
     scale: f32,
-    /// Last frame read back from the GPU (RGBA8, opaque pages → alpha 255).
-    frame: Vec<u8>,
-    frame_width: u32,
-    frame_height: u32,
+    /// The last rendered frame, read back from the GPU when asked for (readback.rs).
+    frame: readback::Frame,
 }
 
 pub struct ServoEngine {
@@ -97,7 +103,7 @@ impl ServoEngine {
     }
 
     fn insert(&mut self, webview: Option<WebView>, context: Rc<SoftwareRenderingContext>, scale: f32) -> u32 {
-        self.views.push(Some(View { webview: webview.clone(), context, scale, frame: Vec::new(), frame_width: 0, frame_height: 0 }));
+        self.views.push(Some(View { webview: webview.clone(), context, scale, frame: readback::Frame::default() }));
         let id = self.views.len() as u32;
         if let Some(webview) = webview {
             self.delegate.register(webview.id(), id);
@@ -119,14 +125,33 @@ impl Engine for ServoEngine {
             std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create profile {profile_dir}: {e}"))?;
             opts.config_dir = Some(dir);
         }
+        let extensions = extensions::load(profile_dir);
+        let blocker = blocker::Blocker::start(profile_dir, waker);
         let servo = ServoBuilder::default()
             .opts(opts)
+            .protocol_registry(extensions::protocols(extensions.clone(), &blocker))
+            .preferences(features::preferences())
             .event_loop_waker(Box::new(ServoWaker(waker)))
             .build();
         servo.setup_logging();
 
         let scheme = ColorScheme::new(&servo);
-        Ok(Self { servo, delegate: Rc::new(Delegate::new(events)), scheme, views: Vec::new(), next_eval: 0 })
+        compat::install(&scheme.content_manager());
+        blocker::Blocker::install_script(&scheme.content_manager());
+        extensions::install_scripts(&extensions, &scheme.content_manager());
+        // Development aid: LUMIWEB_USER_SCRIPT=file.js runs that script in every page
+        // (with LUMIWEB_CONSOLE=1 its console output shows on stderr).
+        if let Some(path) = std::env::var_os("LUMIWEB_USER_SCRIPT") {
+            match std::fs::read_to_string(&path) {
+                Ok(source) => scheme
+                    .content_manager()
+                    .add_script(Rc::new(servo::UserScript::new(source, Some(PathBuf::from(&path))))),
+                Err(e) => eprintln!("lumiweb: LUMIWEB_USER_SCRIPT {}: {e}", PathBuf::from(&path).display()),
+            }
+        }
+        let delegate = Rc::new(Delegate::new(events, extensions, blocker));
+        delegate.logins.install(&scheme.content_manager());
+        Ok(Self { servo, delegate, scheme, views: Vec::new(), next_eval: 0 })
     }
 
     fn spin(&mut self) {
@@ -148,8 +173,8 @@ impl Engine for ServoEngine {
 
     fn create_view(&mut self, width: u32, height: u32, scale: f32) -> Result<u32, String> {
         let context = Rc::new(
-            SoftwareRenderingContext::new(PhysicalSize::new(width, height))
-                .map_err(|e| format!("cannot create a rendering context: {e:?}"))?,
+            new_context(width, height)
+                .map_err(|e| format!("cannot create a rendering context: {e}"))?,
         );
         self.delegate.set_default_size(width, height, scale);
         Ok(self.insert(None, context, scale))
@@ -294,25 +319,15 @@ impl Engine for ServoEngine {
         let Some(view) = self.view_mut(id) else { return false };
         let Some(webview) = &view.webview else { return false };
         webview.paint();
-        let size = view.context.size();
-        let rect = DeviceIntRect::from_size(euclid::Size2D::new(size.width as i32, size.height as i32));
-        let Some(image) = view.context.read_to_image(rect) else { return false };
-        view.context.present();
-        view.frame_width = image.width();
-        view.frame_height = image.height();
-        view.frame = image.into_raw();
+        readback::flush(&view.context);
+        view.frame.painted();
         true
     }
 
     fn pixels(&self, id: u32) -> Pixels {
         match self.view(id) {
-            Some(v) if !v.frame.is_empty() => Pixels {
-                address: v.frame.as_ptr() as usize,
-                width: v.frame_width,
-                height: v.frame_height,
-                stride: v.frame_width * 4,
-            },
-            _ => Pixels::default(),
+            Some(v) => v.frame.pixels(&v.context),
+            None => Pixels::default(),
         }
     }
 
@@ -335,6 +350,59 @@ impl Engine for ServoEngine {
     fn can_go_forward(&self, id: u32) -> bool {
         self.webview(id).is_some_and(|w| w.can_go_forward())
     }
+
+    /// Kept in lumi-sitepolicy, where the delegate and the patched servo-script read it.
+    fn set_site_setting(&mut self, domain: &str, key: &str, value: i32) {
+        lumi_sitepolicy::set(domain, key, value);
+    }
+
+    fn permission_reply(&mut self, _id: u32, request: u32, allow: bool) {
+        self.delegate.permission_reply(request, allow);
+    }
+
+    fn blocked_count(&self, id: u32) -> u32 {
+        self.delegate.blocked_count(id)
+    }
+
+    fn site_data(&self) -> String {
+        sitedata::list(&self.servo)
+    }
+
+    fn clear_site_data(&mut self, site: &str, types: u32) {
+        sitedata::clear(&self.servo, site, types);
+    }
+
+    fn cookies(&self, site: &str) -> String {
+        sitedata::cookies(&self.servo, site)
+    }
+
+    fn limit_cookies(&mut self, site: &str, max_seconds: i64) -> u32 {
+        sitedata::limit(&self.servo, site, max_seconds)
+    }
+
+    fn fill_login(&mut self, view: u32, user: &str, password: &str) -> u32 {
+        let Some(page) = self.webview(view).and_then(|w| w.url()) else { return 0 };
+        match logins::fill_script(&page, user, password) {
+            Some(script) => self.eval(view, &script),
+            None => 0,
+        }
+    }
+}
+
+/// The off-screen surface a view renders into. Despite its name, Servo's
+/// SoftwareRenderingContext renders on the GPU where the system's GL has one (surfman
+/// picks the hardware driver on Linux; LUMIWEB_PERF prints which), and is read back
+/// with `read_to_image`.
+pub(crate) fn new_context(width: u32, height: u32) -> Result<SoftwareRenderingContext, String> {
+    let context = SoftwareRenderingContext::new(PhysicalSize::new(width, height)).map_err(|e| format!("{e:?}"))?;
+    if std::env::var_os("LUMIWEB_PERF").is_some() {
+        use glow::HasContext;
+        let gl = context.glow_gl_api();
+        // SAFETY: a plain query on the context just created (current on this thread).
+        let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
+        eprintln!("perf: strony renderuje {renderer}");
+    }
+    Ok(context)
 }
 
 export_engine!(ServoEngine);

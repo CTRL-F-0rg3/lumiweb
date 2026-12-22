@@ -1,0 +1,170 @@
+// browser::screens — LumiWeb's own screens, shown in tabs like pages.
+//
+// A tab whose `page` is not PAGE_WEB shows one of them instead of an engine view:
+// history, downloads, site settings, notes, shortcuts. Each has a lumi:// address
+// (typed in the address bar, it opens the screen), a title, and a module that
+// draws it (`draw`) and fetches its data when it is shown (`refresh`).
+//
+// All screens scroll the same way: `b.screen_scroll`, clamped against the height
+// the screen reported while drawing (`b.screen_content_h`).
+
+use import gfx::geom;
+use import gfx::geom::Rect;
+use crate::browser::backdrop;
+use crate::browser::actions;
+use crate::browser::cookies;
+use crate::browser::passwords;
+use crate::browser::downloads;
+use crate::browser::history;
+use crate::browser::keys;
+use crate::browser::notes;
+use crate::browser::sessions;
+use crate::browser::sites;
+use crate::browser::state::Browser;
+use crate::browser::strings;
+use crate::browser::tab;
+use crate::browser::theme;
+use crate::browser::ui;
+use crate::browser::web;
+
+public fn url_for(page : i32) -> str {
+    if page == tab::PAGE_HISTORY { return "lumi://historia"; }
+    if page == tab::PAGE_DOWNLOADS { return "lumi://pobrane"; }
+    if page == tab::PAGE_SITES { return "lumi://strony"; }
+    if page == tab::PAGE_NOTES { return "lumi://notatki"; }
+    if page == tab::PAGE_SHORTCUTS { return "lumi://skroty"; }
+    if page == tab::PAGE_SESSIONS { return "lumi://sesje"; }
+    if page == tab::PAGE_COOKIES { return "lumi://ciasteczka"; }
+    if page == tab::PAGE_PASSWORDS { return "lumi://hasla"; }
+    ""
+}
+
+public fn title_for(page : i32) -> str {
+    if page == tab::PAGE_HISTORY { return "Historia"; }
+    if page == tab::PAGE_DOWNLOADS { return "Pobrane"; }
+    if page == tab::PAGE_SITES { return "Ustawienia stron"; }
+    if page == tab::PAGE_NOTES { return "Notatki"; }
+    if page == tab::PAGE_SHORTCUTS { return "Skróty i gesty"; }
+    if page == tab::PAGE_SESSIONS { return "Sesje i karty"; }
+    if page == tab::PAGE_COOKIES { return "Ciasteczka i dane stron"; }
+    if page == tab::PAGE_PASSWORDS { return "Hasła"; }
+    ""
+}
+
+// The screen a lumi:// address names, PAGE_WEB if none.
+public fn page_for_url(url : str) -> i32 {
+    let mut page : i32 = 1;
+    while page <= tab::PAGE_LAST {
+        if url == url_for(page) or url == f"{url_for(page)}/" {
+            return page;
+        }
+        page += 1;
+    }
+    // English names work too.
+    if url == "lumi://history" { return tab::PAGE_HISTORY; }
+    if url == "lumi://downloads" { return tab::PAGE_DOWNLOADS; }
+    if url == "lumi://sites" or url == "lumi://permissions" { return tab::PAGE_SITES; }
+    if url == "lumi://notes" { return tab::PAGE_NOTES; }
+    if url == "lumi://shortcuts" or url == "lumi://skróty" { return tab::PAGE_SHORTCUTS; }
+    if url == "lumi://sessions" { return tab::PAGE_SESSIONS; }
+    if url == "lumi://cookies" { return tab::PAGE_COOKIES; }
+    if url == "lumi://hasła" or url == "lumi://passwords" or url == "lumi://logins" { return tab::PAGE_PASSWORDS; }
+    tab::PAGE_WEB
+}
+
+public fn is_screen_url(url : str) -> bool = strings::starts_with(url, "lumi://");
+
+// Shows a screen: switches to a tab already showing it, else uses the active tab
+// if it is empty, else opens a new tab.
+public fn open(mut b : Browser, page : i32) -> unit {
+    for i in 0..b.tabs.len() {
+        if b.tabs[i].page == page {
+            b.activate(i);
+            refresh(b, page);
+            return;
+        }
+    }
+    let i : usize = b.active;
+    if b.tabs.len() == 0 or not b.tabs[i].is_blank() {
+        b.open_tab("");
+    }
+    let target : usize = b.active;
+    show_in(b, target, page);
+}
+
+// Turns tab `i` into the screen `page`.
+public fn show_in(mut b : Browser, i : usize, page : i32) -> unit {
+    b.tabs[i].page = page;
+    b.tabs[i].url = url_for(page);
+    b.tabs[i].title = title_for(page);
+    b.tabs[i].loading = false;
+    b.tabs[i].reader = false;
+    b.tabs[i].drop_favicon();
+    let view : u32 = b.tabs[i].view;
+    if view != 0 {
+        web::set_visible(view, false);
+    }
+    b.screen_scroll = 0.0;
+    b.query.set_text("");
+    b.address.blur();
+    let url : str = url_for(page);
+    b.address.set_text(url);
+    b.update_title();
+    refresh(b, page);
+    if page == tab::PAGE_HISTORY or page == tab::PAGE_NOTES or page == tab::PAGE_PASSWORDS {
+        b.focus_query();
+    }
+    b.dirty = true;
+}
+
+// Fetches a screen's data again (it was just shown, or its search changed).
+public fn refresh(mut b : Browser, page : i32) -> unit {
+    if page == tab::PAGE_HISTORY { history::refresh(b); }
+    elif page == tab::PAGE_DOWNLOADS { downloads::refresh(b); }
+    elif page == tab::PAGE_SITES { sites::refresh(b); }
+    elif page == tab::PAGE_NOTES { notes::refresh_all(b); }
+    elif page == tab::PAGE_SESSIONS { sessions::refresh(b); }
+    elif page == tab::PAGE_COOKIES { cookies::refresh(b); }
+    elif page == tab::PAGE_PASSWORDS { passwords::refresh(b); }
+}
+
+// Draws the screen of the active tab into `r` (the content area).
+public fn draw(mut b : Browser, page : i32, r : Rect) -> unit {
+    backdrop::card(b.canvas, r, theme::CONTENT_RADIUS);
+    ui::zone(b, r, actions::SCREEN_SCROLL, 0);
+    // A centred column, at most SCREEN_MAX_WIDTH wide.
+    let w : f32 = geom::min_f(r.w - 2.0 * theme::SCREEN_PADDING, theme::SCREEN_MAX_WIDTH);
+    let column : Rect = geom::rect(r.x + (r.w - w) / 2.0, r.y, w, r.h);
+    b.canvas.push_clip(r);
+    let top : f32 = r.y + theme::SCREEN_PADDING - b.screen_scroll;
+    let mut end : f32 = top;
+    if page == tab::PAGE_HISTORY { end = history::draw(b, column, top); }
+    elif page == tab::PAGE_DOWNLOADS { end = downloads::draw(b, column, top); }
+    elif page == tab::PAGE_SITES { end = sites::draw(b, column, top); }
+    elif page == tab::PAGE_NOTES { end = notes::draw(b, column, top); }
+    elif page == tab::PAGE_SHORTCUTS { end = keys::draw(b, column, top); }
+    elif page == tab::PAGE_SESSIONS { end = sessions::draw(b, column, top); }
+    elif page == tab::PAGE_COOKIES { end = cookies::draw(b, column, top); }
+    elif page == tab::PAGE_PASSWORDS { end = passwords::draw(b, column, top); }
+    b.canvas.pop_clip();
+    b.screen_content_h = end + b.screen_scroll - r.y + theme::SCREEN_PADDING;
+    let max_scroll : f32 = geom::max_f(b.screen_content_h - r.h, 0.0);
+    if b.screen_scroll > max_scroll {
+        b.screen_scroll = max_scroll;
+    }
+    let content_h : f32 = b.screen_content_h;
+    let scroll : f32 = b.screen_scroll;
+    ui::scrollbar(b, r, content_h, scroll);
+}
+
+public fn scroll_by(mut b : Browser, dy : f32) -> unit {
+    b.screen_scroll = geom::max_f(b.screen_scroll - dy, 0.0);
+    b.dirty = true;
+}
+
+// The screen's search box changed.
+public fn query_changed(mut b : Browser) -> unit {
+    let page : i32 = b.tabs[b.active].page;
+    b.screen_scroll = 0.0;
+    refresh(b, page);
+}

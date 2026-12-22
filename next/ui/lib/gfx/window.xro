@@ -98,6 +98,7 @@ public struct Event {
     public y : f32,
     public dx : f32,
     public dy : f32,
+    // WHEEL: 1 = notches of a mouse wheel (dx/dy converted from lines), 0 = pixels (touchpad).
     public button : i32,
     public key : i32,
     // Lower-case character of a character key (for shortcuts such as Ctrl+T).
@@ -115,6 +116,8 @@ public struct Event {
 impl Event {
     public fn ctrl(self) -> bool = self.mods & MOD_CTRL != 0;
     public fn shift(self) -> bool = self.mods & MOD_SHIFT != 0;
+    // A wheel event from a mouse wheel's notches (worth smoothing), not a touchpad.
+    public fn wheel_in_lines(self) -> bool = self.button == 1;
     public fn alt(self) -> bool = self.mods & MOD_ALT != 0;
 
     // Ctrl + the given character, e.g. `event.is_shortcut('t')`.
@@ -187,6 +190,11 @@ public fn next_event() -> Event? {
 
 impl Window {
     public fn scale(self) -> f32 = lumigfx::lg_window_scale(self.handle);
+    // Refresh rate of the window's monitor in Hz: draw at most this often.
+    public fn refresh_hz(self) -> f32 {
+        let hz : f32 = lumigfx::lg_window_refresh_hz(self.handle);
+        if hz > 0.0 { hz } else { 60.0 }
+    }
     // Size in logical pixels.
     public fn width(self) -> f32 = lumigfx::lg_window_width(self.handle) as f32 / self.scale();
     public fn height(self) -> f32 = lumigfx::lg_window_height(self.handle) as f32 / self.scale();

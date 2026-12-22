@@ -1,0 +1,461 @@
+// browser::actions — every command of the browser, in one place.
+//
+// A command is a number (the constants below) and one i64 argument. Buttons and
+// rows (ui.xro zones), context menus (menu.xro), keyboard shortcuts and mouse
+// gestures (keys.xro) all end up in `run`, so each thing is done by one piece of
+// code however it was asked for.
+//
+// Commands a user can bind have a name (`by_name`, `name_of`) used in
+// ~/.config/lumiweb/skroty.conf and gesty.conf, and a label for menus (`label`).
+// The rest are internal (rows of a list, parts of a widget).
+//
+// Arguments: usually a tab, group or row index, or an id; -1 means "the active
+// tab" where a tab is expected. Two small numbers travel as `pack(a, b)`.
+
+use crate::browser::cookies;
+use crate::browser::downloads;
+use crate::browser::history;
+use crate::browser::menu;
+use crate::browser::notes;
+use crate::browser::passwords;
+use crate::browser::power;
+use crate::browser::prompt;
+use crate::browser::reader;
+use crate::browser::screens;
+use crate::browser::sessions;
+use crate::browser::sidebar;
+use crate::browser::sites;
+use crate::browser::state::Browser;
+use crate::browser::tab;
+use crate::browser::tree;
+use crate::browser::update;
+use crate::browser::web;
+
+// --- commands a user can bind ----------------------------------------------------------
+public const NONE : i32 = 0;
+public const BACK : i32 = 1;
+public const FORWARD : i32 = 2;
+public const RELOAD : i32 = 3;
+public const FOCUS_ADDRESS : i32 = 4;
+public const QUIT : i32 = 5;
+public const ZOOM_IN : i32 = 6;
+public const ZOOM_OUT : i32 = 7;
+public const ZOOM_RESET : i32 = 8;
+public const SCROLL_TOP : i32 = 9;
+public const NEW_TAB : i32 = 10;
+public const CLOSE_TAB : i32 = 11;          // arg: tab index, -1 = active
+public const NEXT_TAB : i32 = 12;
+public const PREV_TAB : i32 = 13;
+public const REOPEN_TAB : i32 = 14;
+public const DUPLICATE_TAB : i32 = 15;      // arg: tab index, -1 = active
+public const SCROLL_BOTTOM : i32 = 16;
+public const TOGGLE_BRANCH : i32 = 17;      // arg: tab index, -1 = active
+public const CLOSE_BRANCH : i32 = 18;       // arg: tab index, -1 = active
+public const OPEN_LINK_NEW_TAB : i32 = 19;  // the link the menu was opened on
+public const GROUP_NEW : i32 = 20;          // arg: tab index, -1 = active
+public const GROUP_BY_DOMAIN : i32 = 27;
+public const SIDEBAR_PIN : i32 = 30;
+public const MAIN_MENU : i32 = 32;
+public const OPEN_HISTORY : i32 = 40;
+public const OPEN_DOWNLOADS : i32 = 41;
+public const OPEN_SITES : i32 = 42;
+public const OPEN_NOTES : i32 = 43;
+public const OPEN_SHORTCUTS : i32 = 44;
+public const OPEN_SESSIONS : i32 = 45;
+public const OPEN_COOKIES : i32 = 46;
+public const SAVE_SESSION : i32 = 47;
+public const OPEN_PASSWORDS : i32 = 48;
+public const LOGINS_MENU : i32 = 49;       // the saved logins of the active tab's site
+public const GENERATE_PASSWORD : i32 = 33; // a strong password into the page's password fields
+public const READER : i32 = 50;
+public const READER_EXPORT : i32 = 51;      // arg: reader::FORMAT_*
+public const NOTE_ADD : i32 = 52;
+public const NOTE_PICK : i32 = 53;
+public const NOTES_PANEL : i32 = 54;
+public const SITE_PANEL : i32 = 55;
+public const DOWNLOAD_LINK : i32 = 56;      // the link the menu was opened on
+public const SLEEP_TAB : i32 = 57;          // arg: tab index, -1 = the active one is not allowed
+public const SLEEP_OTHERS : i32 = 58;
+public const LOW_POWER : i32 = 59;          // toggles low-power mode
+
+// --- internal ----------------------------------------------------------------------------
+public const ACTIVATE_TAB : i32 = 60;       // arg: tab index
+public const GROUP_ADD : i32 = 61;          // arg: pack(tab index, group index)
+public const GROUP_REMOVE : i32 = 62;       // arg: tab index
+public const GROUP_TOGGLE : i32 = 63;       // arg: group index
+public const GROUP_RENAME : i32 = 64;       // arg: group index
+public const GROUP_CLOSE : i32 = 65;        // arg: group index
+public const GROUP_UNGROUP : i32 = 66;      // arg: group index
+public const GROUP_COLOR : i32 = 67;        // arg: pack(group index, colour)
+public const GROUP_NEW_TAB : i32 = 68;      // arg: group index
+public const SIDEBAR_SCROLL : i32 = 69;     // a scrollable area (wheel only)
+public const SCREEN_SCROLL : i32 = 70;
+public const FOCUS_QUERY : i32 = 71;        // the search box of a screen
+public const CLOSE_OVERLAYS : i32 = 72;
+public const PROMPT_OK : i32 = 73;
+public const PROMPT_CANCEL : i32 = 74;
+public const FOCUS_PROMPT : i32 = 75;
+public const SWALLOW : i32 = 76;            // a panel's background: clicks do nothing
+public const PANEL_SCROLL : i32 = 77;
+public const UPDATE : i32 = 78;             // the updater's tile
+public const HISTORY_OPEN : i32 = 80;       // arg: row
+public const HISTORY_DELETE : i32 = 81;     // arg: row
+public const HISTORY_RANGE : i32 = 82;      // arg: history::RANGE_*
+public const HISTORY_DOMAIN : i32 = 83;     // arg: domain row, -1 = all
+public const HISTORY_FORGET_DOMAIN : i32 = 84;
+public const HISTORY_OPEN_NEW_TAB : i32 = 85;   // arg: row
+public const DL_PAUSE : i32 = 90;           // arg: download id
+public const DL_RESUME : i32 = 91;
+public const DL_CANCEL : i32 = 92;
+public const DL_FORGET : i32 = 93;
+public const DL_VERIFY : i32 = 94;
+public const DL_LIMIT : i32 = 95;           // arg: downloads::LIMITS index
+public const SITE_SET : i32 = 100;          // arg: pack(sites key index, value), for the panel's domain
+public const SITE_RESET_ROW : i32 = 101;    // arg: row of the sites screen
+public const SITE_RESET_DOMAIN : i32 = 102; // arg: row of the sites screen
+public const PERM_ALLOW : i32 = 110;
+public const PERM_ALLOW_ONCE : i32 = 111;
+public const PERM_DENY : i32 = 112;
+public const NOTE_DELETE : i32 = 120;       // arg: note id
+public const NOTE_OPEN : i32 = 121;         // arg: row of the notes screen
+public const NOTE_EDIT : i32 = 122;         // arg: note id
+public const SESSION_RESTORE : i32 = 130;   // arg: snapshot id
+public const SESSION_ADD : i32 = 131;       // arg: snapshot id
+public const SESSION_DELETE : i32 = 132;    // arg: snapshot id
+public const SESSION_RENAME : i32 = 133;    // arg: snapshot id
+public const RESTORE_PREF : i32 = 134;      // arg: 0 restore tabs at start, 1 start empty
+public const SLEEP_AFTER : i32 = 135;       // arg: power::sleep_labels index
+public const LOW_POWER_SET : i32 = 136;     // arg: 0 off, 1 on
+public const COOKIE_RULE : i32 = 140;       // arg: pack(site row, rule)
+public const COOKIE_CLEAR : i32 = 141;      // arg: site row
+public const COOKIE_EXPAND : i32 = 142;     // arg: site row
+public const COOKIE_MAX : i32 = 143;        // arg: index of the lifetime choices
+public const COOKIE_UNUSED : i32 = 144;     // arg: index of the unused-site choices
+public const COOKIE_CLEAN : i32 = 145;
+// passwords (browser/passwords.xro)
+public const PW_OFFER_SAVE : i32 = 150;
+public const PW_OFFER_DISMISS : i32 = 151;
+public const PW_OFFER_NEVER : i32 = 152;
+public const PW_FILL : i32 = 153;           // arg: login id (active tab's site)
+public const PW_REVEAL : i32 = 154;         // arg: login id
+public const PW_DELETE : i32 = 155;         // arg: login id
+public const PW_EDIT_ASK : i32 = 156;       // arg: login id
+public const PW_EDIT : i32 = 157;           // prompt: the new password; arg: login id
+public const PW_UNLOCK_ASK : i32 = 158;
+public const PW_UNLOCK : i32 = 159;         // prompt: the primary password
+public const PW_LOCK : i32 = 160;
+public const PW_PRIMARY : i32 = 161;        // set or change the primary password
+public const PW_PRIMARY_OLD : i32 = 162;    // prompts of that
+public const PW_PRIMARY_NEW : i32 = 163;
+public const PW_PRIMARY_REPEAT : i32 = 164;
+public const PW_RESET : i32 = 165;          // asks, then (prompt) deletes every login
+public const PW_OFFER_PREF : i32 = 166;     // arg: 0 off, 1 on
+public const PW_AUTOFILL_PREF : i32 = 167;  // arg: 0 off, 1 on
+
+public fn pack(a : i64, b : i64) -> i64 = a * 65536 + b;
+public fn high(x : i64) -> i64 = x / 65536;
+public fn low(x : i64) -> i64 = x % 65536;
+
+// A tab argument: -1 = the active tab; none if out of range.
+fn tab_arg(b : Browser, arg : i64) -> usize? {
+    let i : i64 = if arg < 0 { b.active as i64 } else { arg };
+    if i >= 0 and (i as usize) < b.tabs.len() { some(i as usize) } else { none }
+}
+
+public fn run(mut b : Browser, action : i32, arg : i64) -> unit {
+    b.dirty = true;
+    if action == NONE or action == SWALLOW or action == SIDEBAR_SCROLL or action == SCREEN_SCROLL or action == PANEL_SCROLL {
+        return;
+    }
+    // navigation
+    if action == BACK { b.go_back(); }
+    elif action == FORWARD { b.go_forward(); }
+    elif action == RELOAD { b.reload(); }
+    elif action == FOCUS_ADDRESS { b.focus_address(); }
+    elif action == QUIT { b.running = false; }
+    elif action == ZOOM_IN { b.zoom_by(0.1); }
+    elif action == ZOOM_OUT { b.zoom_by(-0.1); }
+    elif action == ZOOM_RESET { b.zoom_by(0.0); }
+    elif action == SCROLL_TOP { web::run_script(b.active_view(), "window.scrollTo({top: 0, behavior: 'smooth'})"); }
+    elif action == SCROLL_BOTTOM {
+        web::run_script(b.active_view(), "window.scrollTo({top: document.documentElement.scrollHeight, behavior: 'smooth'})");
+    }
+    // tabs
+    elif action == NEW_TAB { b.open_tab(""); }
+    elif action == ACTIVATE_TAB { if arg >= 0 { b.activate(arg as usize); } }
+    elif action == CLOSE_TAB { let i : usize = tab_arg(b, arg) ?? return; b.close_tab(i); }
+    elif action == NEXT_TAB { b.next_tab(1); }
+    elif action == PREV_TAB { b.next_tab(-1); }
+    elif action == REOPEN_TAB { b.reopen_tab(); }
+    elif action == DUPLICATE_TAB {
+        let i : usize = tab_arg(b, arg) ?? return;
+        let url : str = b.tabs[i].url;
+        b.open_child_tab(i, url);
+    }
+    elif action == TOGGLE_BRANCH { let i : usize = tab_arg(b, arg) ?? return; tree::toggle(b, i); }
+    elif action == CLOSE_BRANCH { let i : usize = tab_arg(b, arg) ?? return; tree::close_branch(b, i); }
+    elif action == OPEN_LINK_NEW_TAB {
+        let link : str = b.menu.link;
+        if link.len() > 0 {
+            let parent : usize = b.active;
+            b.open_child_tab(parent, link);
+        }
+    }
+    // groups
+    elif action == GROUP_NEW {
+        let i : usize = tab_arg(b, arg) ?? return;
+        prompt::open(b, "Nowa grupa", "Nazwa grupy", tree::suggest_group_name(b, i), GROUP_NEW, i as i64);
+    }
+    elif action == GROUP_ADD { tree::set_group_at(b, high(arg) as usize, low(arg) as usize); }
+    elif action == GROUP_REMOVE { if arg >= 0 { tree::remove_from_group(b, arg as usize); } }
+    elif action == GROUP_TOGGLE { if arg >= 0 { tree::toggle_group(b, arg as usize); } }
+    elif action == GROUP_RENAME {
+        if arg >= 0 and (arg as usize) < b.groups.len() {
+            let name : str = b.groups[arg as usize].name;
+            prompt::open(b, "Zmień nazwę grupy", "Nazwa grupy", name, GROUP_RENAME, arg);
+        }
+    }
+    elif action == GROUP_CLOSE { if arg >= 0 { tree::close_group(b, arg as usize); } }
+    elif action == GROUP_UNGROUP { if arg >= 0 { tree::dissolve_group(b, arg as usize); } }
+    elif action == GROUP_COLOR { tree::set_group_color(b, high(arg) as usize, low(arg) as u32); }
+    elif action == GROUP_NEW_TAB { if arg >= 0 { tree::new_tab_in_group(b, arg as usize); } }
+    elif action == GROUP_BY_DOMAIN { tree::group_by_domain(b); }
+    // sidebar and menus
+    elif action == SIDEBAR_PIN { sidebar::toggle_pin(b); }
+    elif action == MAIN_MENU { menu::main(b); }
+    elif action == CLOSE_OVERLAYS { b.close_overlays(); }
+    elif action == UPDATE { update::click(b); }
+    // LumiWeb's screens
+    elif action == OPEN_HISTORY { screens::open(b, tab::PAGE_HISTORY); }
+    elif action == OPEN_DOWNLOADS { screens::open(b, tab::PAGE_DOWNLOADS); }
+    elif action == OPEN_SITES { screens::open(b, tab::PAGE_SITES); }
+    elif action == OPEN_NOTES { screens::open(b, tab::PAGE_NOTES); }
+    elif action == OPEN_SHORTCUTS { screens::open(b, tab::PAGE_SHORTCUTS); }
+    elif action == OPEN_SESSIONS { screens::open(b, tab::PAGE_SESSIONS); }
+    elif action == OPEN_COOKIES { screens::open(b, tab::PAGE_COOKIES); }
+    // sessions and power
+    elif action == SAVE_SESSION { sessions::ask_save(b); }
+    elif action == SESSION_RESTORE { sessions::restore(b, arg, true); }
+    elif action == SESSION_ADD { sessions::restore(b, arg, false); }
+    elif action == SESSION_DELETE { sessions::delete(b, arg); }
+    elif action == SESSION_RENAME { sessions::ask_rename(b, arg); }
+    elif action == RESTORE_PREF { sessions::set_restore(b, arg == 0); }
+    elif action == SLEEP_TAB {
+        if arg >= 0 and not power::sleep_tab(b, arg as usize) {
+            b.show_toast("Tej karty nie można teraz uśpić (jest otwarta, gra film albo czeka na odpowiedź).");
+        }
+    }
+    elif action == SLEEP_OTHERS { power::sleep_others(b); }
+    elif action == LOW_POWER { let on : bool = not b.power.low; power::set_low_power(b, on); }
+    elif action == LOW_POWER_SET { power::set_low_power(b, arg == 1); }
+    elif action == SLEEP_AFTER { power::set_sleep_after(b, arg); }
+    // cookies
+    elif action == COOKIE_RULE { cookies::set_rule(b, high(arg), low(arg)); }
+    elif action == COOKIE_CLEAR { cookies::clear_row(b, arg); }
+    elif action == COOKIE_EXPAND { cookies::toggle_row(b, arg); }
+    elif action == COOKIE_MAX { cookies::set_max(b, arg); }
+    elif action == COOKIE_UNUSED { cookies::set_unused(b, arg); }
+    elif action == COOKIE_CLEAN { cookies::clean_now(b); }
+    // passwords
+    elif action == OPEN_PASSWORDS { screens::open(b, tab::PAGE_PASSWORDS); }
+    elif action == LOGINS_MENU { menu::logins(b); }
+    elif action == GENERATE_PASSWORD { passwords::insert_generated(b); }
+    elif action == PW_OFFER_SAVE { passwords::save_offer(b); }
+    elif action == PW_OFFER_DISMISS { passwords::dismiss_offer(b); }
+    elif action == PW_OFFER_NEVER { passwords::never_offer(b); }
+    elif action == PW_FILL { passwords::fill_id(b, arg); }
+    elif action == PW_REVEAL { passwords::toggle_reveal(b, arg); }
+    elif action == PW_DELETE { passwords::delete(b, arg); }
+    elif action == PW_EDIT_ASK { passwords::ask_edit(b, arg); }
+    elif action == PW_UNLOCK_ASK { passwords::ask_unlock(b, NONE, 0); }
+    elif action == PW_LOCK { passwords::lock(b); }
+    elif action == PW_PRIMARY { passwords::change_primary(b); }
+    elif action == PW_RESET { passwords::ask_reset(b); }
+    elif action == PW_OFFER_PREF { passwords::set_offer_saving(b, arg == 1); }
+    elif action == PW_AUTOFILL_PREF { passwords::set_autofill(b, arg == 1); }
+    elif action == FOCUS_QUERY { b.focus_query(); }
+    // page tools
+    elif action == READER { reader::toggle(b); }
+    elif action == READER_EXPORT { reader::export(b, arg as i32); }
+    elif action == NOTE_ADD { notes::ask_new(b, ""); }
+    elif action == NOTE_PICK { notes::start_pick(b); }
+    elif action == NOTES_PANEL { notes::toggle_panel(b); }
+    elif action == SITE_PANEL { sites::toggle_panel(b); }
+    elif action == DOWNLOAD_LINK {
+        let link : str = b.menu.link;
+        if link.len() > 0 {
+            downloads::start(b, link);
+        }
+    }
+    // dialogs
+    elif action == PROMPT_OK { prompt::submit(b); }
+    elif action == PROMPT_CANCEL { prompt::close(b); }
+    elif action == FOCUS_PROMPT { b.prompt.field.focus(); }
+    // history screen
+    elif action == HISTORY_OPEN { history::open_row(b, arg, false); }
+    elif action == HISTORY_OPEN_NEW_TAB { history::open_row(b, arg, true); }
+    elif action == HISTORY_DELETE { history::delete_row(b, arg); }
+    elif action == HISTORY_RANGE { history::set_range(b, arg as i32); }
+    elif action == HISTORY_DOMAIN { history::set_domain(b, arg); }
+    elif action == HISTORY_FORGET_DOMAIN { history::forget_domain(b); }
+    // downloads
+    elif action == DL_PAUSE { downloads::pause(b, arg); }
+    elif action == DL_RESUME { downloads::resume(b, arg); }
+    elif action == DL_CANCEL { downloads::cancel(b, arg); }
+    elif action == DL_FORGET { downloads::forget(b, arg); }
+    elif action == DL_VERIFY { prompt::open(b, "Sprawdź sumę SHA-256", "Oczekiwana suma (64 znaki szesnastkowe)", "", DL_VERIFY, arg); }
+    elif action == DL_LIMIT { downloads::set_limit(b, arg); }
+    // site settings and permissions
+    elif action == SITE_SET { sites::set_from_panel(b, high(arg) as usize, low(arg)); }
+    elif action == SITE_RESET_ROW { sites::reset_row(b, arg); }
+    elif action == SITE_RESET_DOMAIN { sites::reset_domain_of_row(b, arg); }
+    elif action == PERM_ALLOW { sites::answer_permission(b, true, true); }
+    elif action == PERM_ALLOW_ONCE { sites::answer_permission(b, true, false); }
+    elif action == PERM_DENY { sites::answer_permission(b, false, true); }
+    // notes
+    elif action == NOTE_DELETE { notes::delete(b, arg); }
+    elif action == NOTE_OPEN { notes::open_row(b, arg); }
+    elif action == NOTE_EDIT { notes::ask_edit(b, arg); }
+}
+
+// A dialog opened by `run` was confirmed with `text`.
+public fn prompt_done(mut b : Browser, action : i32, arg : i64, text : str) -> unit {
+    b.dirty = true;
+    if action == GROUP_NEW {
+        tree::new_group_with(b, arg as usize, text);
+    } elif action == GROUP_RENAME {
+        tree::rename_group(b, arg as usize, text);
+    } elif action == NOTE_ADD {
+        notes::add(b, text);
+    } elif action == NOTE_EDIT {
+        notes::edit(b, arg, text);
+    } elif action == DL_VERIFY {
+        downloads::verify(b, arg, text);
+    } elif action == SAVE_SESSION {
+        sessions::save_named(b, text);
+    } elif action == SESSION_RENAME {
+        sessions::rename(b, arg, text);
+    } elif action == PW_UNLOCK {
+        passwords::unlock_done(b, text);
+    } elif action == PW_EDIT {
+        passwords::edit_done(b, arg, text);
+    } elif action == PW_PRIMARY_OLD {
+        passwords::old_primary_done(b, text);
+    } elif action == PW_PRIMARY_NEW {
+        passwords::new_primary_done(b, text);
+    } elif action == PW_PRIMARY_REPEAT {
+        passwords::repeat_primary_done(b, text);
+    } elif action == PW_RESET {
+        passwords::reset_done(b, text);
+    }
+}
+
+// --- names and labels ------------------------------------------------------------------------
+
+// The command a config file names ("close-tab"), NONE if unknown.
+public fn by_name(name : str) -> i32 {
+    let mut a : i32 = 1;
+    while a < 60 {
+        if name_of(a) == name {
+            return a;
+        }
+        a += 1;
+    }
+    NONE
+}
+
+// The config-file name of a bindable command ("" for internal ones).
+public fn name_of(action : i32) -> str {
+    if action == BACK { return "back"; }
+    if action == FORWARD { return "forward"; }
+    if action == RELOAD { return "reload"; }
+    if action == FOCUS_ADDRESS { return "focus-address"; }
+    if action == QUIT { return "quit"; }
+    if action == ZOOM_IN { return "zoom-in"; }
+    if action == ZOOM_OUT { return "zoom-out"; }
+    if action == ZOOM_RESET { return "zoom-reset"; }
+    if action == SCROLL_TOP { return "scroll-top"; }
+    if action == SCROLL_BOTTOM { return "scroll-bottom"; }
+    if action == NEW_TAB { return "new-tab"; }
+    if action == CLOSE_TAB { return "close-tab"; }
+    if action == NEXT_TAB { return "next-tab"; }
+    if action == PREV_TAB { return "prev-tab"; }
+    if action == REOPEN_TAB { return "reopen-tab"; }
+    if action == DUPLICATE_TAB { return "duplicate-tab"; }
+    if action == TOGGLE_BRANCH { return "toggle-branch"; }
+    if action == CLOSE_BRANCH { return "close-branch"; }
+    if action == OPEN_LINK_NEW_TAB { return "open-link-new-tab"; }
+    if action == GROUP_NEW { return "new-group"; }
+    if action == GROUP_BY_DOMAIN { return "group-by-domain"; }
+    if action == SIDEBAR_PIN { return "pin-sidebar"; }
+    if action == MAIN_MENU { return "main-menu"; }
+    if action == OPEN_HISTORY { return "history"; }
+    if action == OPEN_DOWNLOADS { return "downloads"; }
+    if action == OPEN_SITES { return "site-settings"; }
+    if action == OPEN_NOTES { return "notes"; }
+    if action == OPEN_SHORTCUTS { return "shortcuts"; }
+    if action == OPEN_SESSIONS { return "sessions"; }
+    if action == OPEN_COOKIES { return "cookies"; }
+    if action == SAVE_SESSION { return "save-session"; }
+    if action == OPEN_PASSWORDS { return "passwords"; }
+    if action == LOGINS_MENU { return "logins-menu"; }
+    if action == GENERATE_PASSWORD { return "generate-password"; }
+    if action == SLEEP_TAB { return "sleep-tab"; }
+    if action == SLEEP_OTHERS { return "sleep-other-tabs"; }
+    if action == LOW_POWER { return "low-power"; }
+    if action == READER { return "reader"; }
+    if action == NOTE_ADD { return "add-note"; }
+    if action == NOTE_PICK { return "pin-note"; }
+    if action == NOTES_PANEL { return "notes-panel"; }
+    if action == SITE_PANEL { return "site-panel"; }
+    if action == DOWNLOAD_LINK { return "download-link"; }
+    ""
+}
+
+// What a command is called in menus and on the shortcuts screen.
+public fn label(action : i32) -> str {
+    if action == BACK { return "Wstecz"; }
+    if action == FORWARD { return "Dalej"; }
+    if action == RELOAD { return "Odśwież"; }
+    if action == FOCUS_ADDRESS { return "Pasek adresu"; }
+    if action == QUIT { return "Zamknij LumiWeb"; }
+    if action == ZOOM_IN { return "Powiększ"; }
+    if action == ZOOM_OUT { return "Pomniejsz"; }
+    if action == ZOOM_RESET { return "Rozmiar 100 %"; }
+    if action == SCROLL_TOP { return "Na początek strony"; }
+    if action == SCROLL_BOTTOM { return "Na koniec strony"; }
+    if action == NEW_TAB { return "Nowa karta"; }
+    if action == CLOSE_TAB { return "Zamknij kartę"; }
+    if action == NEXT_TAB { return "Następna karta"; }
+    if action == PREV_TAB { return "Poprzednia karta"; }
+    if action == REOPEN_TAB { return "Przywróć zamkniętą kartę"; }
+    if action == DUPLICATE_TAB { return "Powiel kartę"; }
+    if action == TOGGLE_BRANCH { return "Zwiń/rozwiń gałąź"; }
+    if action == CLOSE_BRANCH { return "Zamknij gałąź"; }
+    if action == OPEN_LINK_NEW_TAB { return "Otwórz link w nowej karcie"; }
+    if action == GROUP_NEW { return "Nowa grupa z karty…"; }
+    if action == GROUP_BY_DOMAIN { return "Grupuj karty według stron"; }
+    if action == SIDEBAR_PIN { return "Przypnij pasek kart"; }
+    if action == MAIN_MENU { return "Menu"; }
+    if action == OPEN_HISTORY { return "Historia"; }
+    if action == OPEN_DOWNLOADS { return "Pobrane"; }
+    if action == OPEN_SITES { return "Ustawienia stron"; }
+    if action == OPEN_NOTES { return "Notatki"; }
+    if action == OPEN_SHORTCUTS { return "Skróty i gesty"; }
+    if action == OPEN_SESSIONS { return "Sesje i karty"; }
+    if action == OPEN_COOKIES { return "Ciasteczka i dane stron"; }
+    if action == SAVE_SESSION { return "Zapisz migawkę kart…"; }
+    if action == OPEN_PASSWORDS { return "Hasła"; }
+    if action == LOGINS_MENU { return "Zapisane hasła tej strony"; }
+    if action == GENERATE_PASSWORD { return "Wstaw wygenerowane hasło"; }
+    if action == SLEEP_TAB { return "Uśpij kartę"; }
+    if action == SLEEP_OTHERS { return "Uśpij pozostałe karty"; }
+    if action == LOW_POWER { return "Tryb oszczędny"; }
+    if action == READER { return "Tryb czytelnika"; }
+    if action == NOTE_ADD { return "Dodaj notatkę…"; }
+    if action == NOTE_PICK { return "Przypnij notatkę do elementu…"; }
+    if action == NOTES_PANEL { return "Notatki tej strony"; }
+    if action == SITE_PANEL { return "Ustawienia tej strony"; }
+    if action == DOWNLOAD_LINK { return "Pobierz link"; }
+    name_of(action)
+}

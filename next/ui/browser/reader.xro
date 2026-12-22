@@ -1,0 +1,373 @@
+// browser::reader — reader mode: the page's article alone, as clean text.
+//
+// `toggle` asks the page for its content with EXTRACT_SCRIPT, which finds the main
+// article and returns it as lines "<kind>\t<text>" (T title, H heading, P
+// paragraph, L list item, Q quote, C code line). Everything else happens here,
+// locally: the blocks are wrapped to the column width and drawn by LumiWeb, over
+// the page, and can be exported to Markdown, HTML or plain text.
+//
+// One article is kept at a time, for the tab whose id is `Reader.tab`.
+
+use import gfx::color;
+use import gfx::color::Color;
+use import gfx::geom;
+use import gfx::geom::Rect;
+use crate::browser::actions;
+use crate::browser::db;
+use crate::browser::state::Browser;
+use crate::browser::strings;
+use crate::browser::tab::Tab;
+use crate::browser::theme;
+use crate::browser::ui;
+use crate::browser::web;
+use crate::browser::web::WebEvent;
+
+public const FORMAT_MARKDOWN : i32 = 0;
+public const FORMAT_HTML : i32 = 1;
+public const FORMAT_TEXT : i32 = 2;
+
+const COLUMN : f32 = 680.0;
+
+public struct Block {
+    public kind : u8,                // 'T' 'H' 'P' 'L' 'Q' 'C'
+    public text : str,
+}
+
+public struct Line {
+    public kind : u8,
+    public text : str,
+    public y : f32,                  // baseline, from the top of the article
+    public first : bool,             // first line of its block (list bullets)
+}
+
+public struct Reader {
+    public tab : u64,
+    public url : str,
+    public title : str,
+    public blocks : [Block],
+    public lines : [Line],
+    public width : f32,              // the width `lines` were wrapped for (0 = not yet)
+    public content_h : f32,
+    public scroll : f32,
+    public probe : u32,
+    public loading : bool,
+}
+
+public fn new() -> Reader = Reader {
+    tab: 0, url: "", title: "", blocks: [], lines: [], width: 0.0, content_h: 0.0, scroll: 0.0, probe: 0, loading: false,
+};
+
+const EXTRACT_SCRIPT : str = "(() => {
+  const clean = (t) => (t || '').replace(/\\s+/g, ' ').trim();
+  const pick = () => {
+    const found = document.querySelector('article') || document.querySelector('main') || document.querySelector('[role=main]');
+    if (found) return found;
+    let best = null, score = 0;
+    for (const el of document.querySelectorAll('div, section')) {
+      let s = 0;
+      for (const p of el.children) if (p.tagName === 'P') s += p.textContent.length;
+      if (s > score) { score = s; best = el; }
+    }
+    return best || document.body;
+  };
+  const root = pick();
+  const h1 = document.querySelector('h1');
+  const title = clean(h1 ? h1.textContent : document.title);
+  const out = ['T\\t' + title];
+  const skip = /^(SCRIPT|STYLE|NAV|ASIDE|FOOTER|FORM|BUTTON|NOSCRIPT|SVG|IFRAME|TEMPLATE)$/;
+  const walk = (el) => {
+    for (const n of el.children) {
+      const tag = n.tagName;
+      if (skip.test(tag)) continue;
+      const style = getComputedStyle(n);
+      if (style.display === 'none' || style.visibility === 'hidden') continue;
+      if (/^H[1-6]$/.test(tag)) { const t = clean(n.textContent); if (t && t !== title) out.push('H\\t' + t); }
+      else if (tag === 'P') { const t = clean(n.textContent); if (t.length > 1) out.push('P\\t' + t); }
+      else if (tag === 'LI') { const t = clean(n.textContent); if (t) out.push('L\\t' + t); }
+      else if (tag === 'BLOCKQUOTE') { const t = clean(n.textContent); if (t) out.push('Q\\t' + t); }
+      else if (tag === 'FIGCAPTION') { const t = clean(n.textContent); if (t) out.push('Q\\t' + t); }
+      else if (tag === 'PRE') { for (const line of n.textContent.split('\\n')) out.push('C\\t' + line.replace(/\\t/g, '    ')); }
+      else walk(n);
+    }
+  };
+  walk(root);
+  if (out.length < 3) {
+    for (const p of document.querySelectorAll('p')) { const t = clean(p.textContent); if (t.length > 40) out.push('P\\t' + t); }
+  }
+  return out.join('\\n');
+})()";
+
+// Turns reader mode on or off for the active tab.
+public fn toggle(mut b : Browser) -> unit {
+    let i : usize = b.active;
+    let t : Tab = b.tabs[i];
+    if t.reader {
+        b.tabs[i].reader = false;
+        return;
+    }
+    if not t.is_web() or t.url.len() == 0 {
+        b.show_toast("Tryb czytelnika działa na stronach internetowych.");
+        return;
+    }
+    b.close_overlays();
+    b.tabs[i].reader = true;
+    if b.reader.tab == t.id and b.reader.url == t.url and b.reader.blocks.len() > 0 {
+        return;          // the same article is still here
+    }
+    b.reader.tab = t.id;
+    b.reader.url = t.url;
+    b.reader.title = t.title;
+    b.reader.blocks = [];
+    b.reader.lines = [];
+    b.reader.width = 0.0;
+    b.reader.scroll = 0.0;
+    b.reader.loading = true;
+    b.reader.probe = web::eval(t.view, EXTRACT_SCRIPT);
+}
+
+// The tab left the page: reader mode ends for it.
+public fn page_changed(mut b : Browser, i : usize) -> unit {
+    if b.tabs[i].reader and b.tabs[i].url != b.reader.url {
+        b.tabs[i].reader = false;
+    }
+}
+
+public fn on_result(mut b : Browser, e : WebEvent) -> bool {
+    if b.reader.probe == 0 or e.value as u32 != b.reader.probe {
+        return false;
+    }
+    b.reader.probe = 0;
+    b.reader.loading = false;
+    let lines : [str] = strings::lines(e.text);
+    let mut blocks : [Block] = [];
+    for k in 0..lines.len() {
+        let line : str = lines[k];
+        if line.len() < 2 or line[1] != '\t' as u8 {
+            continue;
+        }
+        let kind : u8 = line[0];
+        let text : str = line[2..line.len()];
+        if kind == 'T' as u8 {
+            if text.len() > 0 {
+                b.reader.title = text;
+            }
+            continue;
+        }
+        blocks.push(Block { kind, text });
+    }
+    b.reader.blocks = blocks;
+    b.reader.width = 0.0;
+    b.dirty = true;
+    true
+}
+
+fn size_of(kind : u8) -> f32 {
+    if kind == 'H' as u8 { return theme::READER_FONT_SIZE + 5.0; }
+    if kind == 'C' as u8 { return theme::READER_FONT_SIZE - 3.0; }
+    if kind == 'Q' as u8 { return theme::READER_FONT_SIZE - 1.0; }
+    theme::READER_FONT_SIZE
+}
+
+fn line_height(kind : u8) -> f32 = if kind == 'C' as u8 { size_of(kind) * 1.4 } else { size_of(kind) * 1.55 };
+
+// Space before a block.
+fn gap_before(kind : u8, previous : u8) -> f32 {
+    if kind == 'H' as u8 { return 22.0; }
+    if kind == 'C' as u8 and previous == 'C' as u8 { return 0.0; }
+    if kind == 'L' as u8 and previous == 'L' as u8 { return 4.0; }
+    12.0
+}
+
+fn indent(kind : u8) -> f32 = if kind == 'L' as u8 or kind == 'Q' as u8 { 22.0 } elif kind == 'C' as u8 { 14.0 } else { 0.0 };
+
+// Wraps the article for a column `width` wide.
+fn layout(mut b : Browser, width : f32) -> unit {
+    let mut lines : [Line] = [];
+    // The title first, large.
+    let title : str = b.reader.title;
+    let title_size : f32 = theme::READER_FONT_SIZE + 12.0;
+    let mut y : f32 = 0.0;
+    let title_lines : [str] = ui::wrap(b, title, title_size, width);
+    for k in 0..title_lines.len() {
+        y += title_size * 1.3;
+        lines.push(Line { kind: 'T' as u8, text: title_lines[k], y, first: k == 0 });
+    }
+    y += 18.0;
+    let mut previous : u8 = 'T' as u8;
+    for k in 0..b.reader.blocks.len() {
+        let block : Block = b.reader.blocks[k];
+        y += gap_before(block.kind, previous);
+        previous = block.kind;
+        let w : f32 = width - indent(block.kind);
+        if block.kind == 'C' as u8 {
+            y += line_height(block.kind);
+            lines.push(Line { kind: block.kind, text: block.text, y, first: true });
+            continue;
+        }
+        let wrapped : [str] = ui::wrap(b, block.text, size_of(block.kind), w);
+        for n in 0..wrapped.len() {
+            y += line_height(block.kind);
+            lines.push(Line { kind: block.kind, text: wrapped[n], y, first: n == 0 });
+        }
+    }
+    b.reader.lines = lines;
+    b.reader.width = width;
+    b.reader.content_h = y + 60.0;
+}
+
+fn paper() -> Color = color::hex(0x1a1424);
+fn ink() -> Color = color::hex(0xe9e3d6);
+
+public fn draw(mut b : Browser, r : Rect) -> unit {
+    b.canvas.fill(r, theme::CONTENT_RADIUS, paper());
+    ui::zone(b, r, actions::SCREEN_SCROLL, 1);
+    let width : f32 = geom::min_f(r.w - 80.0, COLUMN);
+    let x : f32 = r.x + (r.w - width) / 2.0;
+    if b.reader.loading {
+        b.canvas.text(theme::FONT_UI, "Czytam stronę…", x, r.y + 60.0, theme::READER_FONT_SIZE, theme::text_dim());
+        toolbar(b, r);
+        return;
+    }
+    if b.reader.width != width {
+        layout(b, width);
+    }
+    let max_scroll : f32 = geom::max_f(b.reader.content_h - r.h + 40.0, 0.0);
+    if b.reader.scroll > max_scroll {
+        b.reader.scroll = max_scroll;
+    }
+    let top : f32 = r.y + 56.0 - b.reader.scroll;
+    b.canvas.push_clip(r);
+    for k in 0..b.reader.lines.len() {
+        let line : Line = b.reader.lines[k];
+        let base : f32 = top + line.y;
+        if base < r.y - 40.0 or base > r.bottom() + 40.0 {
+            continue;
+        }
+        let kind : u8 = line.kind;
+        let lx : f32 = x + indent(kind);
+        if kind == 'T' as u8 {
+            b.canvas.text(theme::FONT_UI, line.text, x, base, theme::READER_FONT_SIZE + 12.0, color::white());
+        } elif kind == 'H' as u8 {
+            b.canvas.text(theme::FONT_UI, line.text, lx, base, size_of(kind), color::white());
+        } elif kind == 'Q' as u8 {
+            b.canvas.fill(geom::rect(x + 4.0, base - size_of(kind) - 4.0, 3.0, line_height(kind)), 1.5, theme::accent_2());
+            b.canvas.text(theme::FONT_UI, line.text, lx, base, size_of(kind), color::mix(ink(), theme::text_dim(), 0.5));
+        } elif kind == 'C' as u8 {
+            b.canvas.fill(geom::rect(x, base - size_of(kind) - 3.0, width, line_height(kind)), 0.0, color::hex_alpha(0xffffff, 0.04));
+            b.canvas.text(theme::FONT_UI, line.text, lx, base, size_of(kind), color::hex(0xc8e1ff));
+        } else {
+            if kind == 'L' as u8 and line.first {
+                b.canvas.circle(x + 8.0, base - size_of(kind) * 0.33, 2.5, ink());
+            }
+            b.canvas.text(theme::FONT_UI, line.text, lx, base, size_of(kind), ink());
+        }
+    }
+    b.canvas.pop_clip();
+    let content_h : f32 = b.reader.content_h;
+    let scroll : f32 = b.reader.scroll;
+    ui::scrollbar(b, r, content_h + 56.0, scroll);
+    toolbar(b, r);
+}
+
+// Export buttons and "close", top right of the article.
+fn toolbar(mut b : Browser, r : Rect) -> unit {
+    let labels : [str] = ["Markdown", "HTML", "Tekst"];
+    let close_w : f32 = ui::button_width(b, "Zamknij");
+    let mut bx : f32 = r.right() - 14.0 - close_w;
+    let by : f32 = r.y + 12.0;
+    ui::button(b, geom::rect(bx, by, close_w, 28.0), "Zamknij", actions::READER, 0, false);
+    let mut k : usize = labels.len();
+    while k > 0 {
+        k -= 1;
+        let bw : f32 = ui::button_width(b, labels[k]);
+        bx -= 8.0 + bw;
+        ui::button(b, geom::rect(bx, by, bw, 28.0), labels[k], actions::READER_EXPORT, k as i64, false);
+    }
+    b.canvas.text(theme::FONT_UI, "Zapisz jako:", bx - 80.0, b.canvas.baseline(theme::FONT_UI, by + 14.0, theme::SMALL_FONT_SIZE),
+        theme::SMALL_FONT_SIZE, theme::text_dim());
+}
+
+public fn scroll_by(mut b : Browser, dy : f32) -> unit {
+    b.reader.scroll = geom::max_f(b.reader.scroll - dy, 0.0);
+    b.dirty = true;
+}
+
+// --- export ------------------------------------------------------------------------------------
+
+// Saves the article in the user's download folder. Written piece by piece
+// (db::write), so a long article is not rebuilt as one string block after block.
+public fn export(mut b : Browser, format : i32) -> unit {
+    if b.reader.blocks.len() == 0 {
+        b.show_toast("Nie ma czego zapisać.");
+        return;
+    }
+    let title : str = b.reader.title;
+    let url : str = b.reader.url;
+    let ext : str = if format == FORMAT_HTML { "html" } elif format == FORMAT_TEXT { "txt" } else { "md" };
+    let path : str = f"{db::downloads_dir()}/{strings::file_name(title)}.{ext}";
+    db::write_begin(path);
+    if format == FORMAT_HTML {
+        let t : str = strings::html_escape(title);
+        let u : str = strings::html_escape(url);
+        db::write("<!DOCTYPE html>\n<html lang=\"pl\"><head><meta charset=\"utf-8\">");
+        db::write(f"<title>{t}</title>\n");
+        db::write("<style>body \{ max-width: 42em; margin: 3em auto; padding: 0 1em; font: 18px/1.6 Georgia, serif \}\n");
+        db::write("blockquote \{ border-left: 3px solid #ccc; margin-left: 0; padding-left: 1em; color: #555 \}\n");
+        db::write("pre \{ background: #f4f4f4; padding: .8em; overflow: auto \}</style></head><body>\n");
+        db::write(f"<h1>{t}</h1>\n<p><a href=\"{u}\">{u}</a></p>\n");
+    } elif format == FORMAT_TEXT {
+        db::write(f"{title}\n{url}\n\n");
+    } else {
+        db::write(f"# {title}\n\n<{url}>\n\n");
+    }
+    let mut in_code : bool = false;
+    for k in 0..b.reader.blocks.len() {
+        let block : Block = b.reader.blocks[k];
+        let kind : u8 = block.kind;
+        if in_code and kind != 'C' as u8 {
+            end_code(format);
+            in_code = false;
+        }
+        if kind == 'C' as u8 and not in_code {
+            if format == FORMAT_HTML { db::write("<pre>"); } elif format == FORMAT_MARKDOWN { db::write("```\n"); }
+            in_code = true;
+        }
+        write_block(format, kind, block.text);
+    }
+    if in_code {
+        end_code(format);
+    }
+    if format == FORMAT_HTML {
+        db::write("</body></html>\n");
+    }
+    if db::write_end() {
+        b.show_toast(f"Zapisano: {path}");
+    } else {
+        b.show_toast(f"Nie udało się zapisać: {db::last_error()}");
+    }
+}
+
+fn end_code(format : i32) -> unit {
+    if format == FORMAT_HTML { db::write("</pre>\n"); } elif format == FORMAT_MARKDOWN { db::write("```\n\n"); } else { db::write("\n"); }
+}
+
+fn write_block(format : i32, kind : u8, t : str) -> unit {
+    if format == FORMAT_HTML {
+        let e : str = strings::html_escape(t);
+        if kind == 'H' as u8 { db::write(f"<h2>{e}</h2>\n"); }
+        elif kind == 'L' as u8 { db::write(f"<ul><li>{e}</li></ul>\n"); }
+        elif kind == 'Q' as u8 { db::write(f"<blockquote>{e}</blockquote>\n"); }
+        elif kind == 'C' as u8 { db::write(f"{e}\n"); }
+        else { db::write(f"<p>{e}</p>\n"); }
+    } elif format == FORMAT_MARKDOWN {
+        if kind == 'H' as u8 { db::write(f"## {t}\n\n"); }
+        elif kind == 'L' as u8 { db::write(f"- {t}\n"); }
+        elif kind == 'Q' as u8 { db::write(f"> {t}\n\n"); }
+        elif kind == 'C' as u8 { db::write(f"{t}\n"); }
+        else { db::write(f"{t}\n\n"); }
+    } else {
+        if kind == 'L' as u8 { db::write(f"  • {t}\n"); }
+        elif kind == 'C' as u8 { db::write(f"    {t}\n"); }
+        else { db::write(f"{t}\n\n"); }
+    }
+}

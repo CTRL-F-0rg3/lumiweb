@@ -1,22 +1,35 @@
 // browser::draw — paints the browser chrome and the page, one frame at a time.
+//
+// Order matters twice: what is drawn later is on top, and its ui zones
+// (browser/ui.xro) catch the mouse first. So: page, toolbar, sidebar (it floats
+// over both when widened), panels, gesture trail, toast, menu, dialog, tooltip.
 
-use import gfx::canvas::Canvas;
 use import gfx::color;
 use import gfx::color::Color;
 use import gfx::geom;
 use import gfx::geom::Rect;
-use import gfx::text;
 use import gfx::texture::Texture;
 use import gfx::window;
-use crate::browser::address;
+use crate::browser::actions;
+use crate::browser::backdrop;
+use crate::browser::icons;
+use crate::browser::keys;
 use crate::browser::layout::Hit;
 use crate::browser::layout::Layout;
+use crate::browser::menu;
+use crate::browser::notes;
+use crate::browser::passwords;
+use crate::browser::prompt;
+use crate::browser::reader;
+use crate::browser::screens;
+use crate::browser::sidebar;
+use crate::browser::sites;
 use crate::browser::state::Browser;
 use crate::browser::tab::Tab;
 use crate::browser::theme;
+use crate::browser::ui;
 use crate::browser::video;
 
-const PI : f32 = 3.14159265;
 const ADDRESS_PLACEHOLDER : str = "Szukaj lub wpisz adres…";
 
 public fn frame(mut b : Browser) -> unit {
@@ -25,134 +38,57 @@ public fn frame(mut b : Browser) -> unit {
     if not b.canvas.begin(color::transparent()) {
         return;
     }
+    ui::begin(b);
+    b.tip_text = "";
     let lay : Layout = b.layout();
     let now : f32 = window::time() as f32;
-    let radius : f32 = window_radius(b);
-    b.canvas.fill(geom::rect(0.0, 0.0, lay.width, lay.height), radius, theme::background());
-
-    sidebar(b, lay, now);
-    toolbar(b, lay);
-    page(b, lay, now);
-    tooltip(b, lay);
-
-    b.canvas.end();
-}
-
-// --- sidebar ---------------------------------------------------------------------------
-
-// A maximised window fills the screen edge to edge, so its corners stay square.
-fn window_radius(b : Browser) -> f32 = if b.window.is_maximized() { 0.0 } else { theme::WINDOW_RADIUS };
-
-fn sidebar(mut b : Browser, lay : Layout, now : f32) -> unit {
-    // Rounded on the left (the window's corners), square where it meets the toolbar.
-    let radius : f32 = window_radius(b);
-    b.canvas.fill(lay.sidebar, radius, theme::sidebar());
-    b.canvas.fill(geom::rect(radius, 0.0, lay.sidebar.w - radius, lay.sidebar.h), 0.0, theme::sidebar());
-
-    window_button(b, lay.close, theme::close_button(), b.hovered == Hit::Close);
-    window_button(b, lay.minimize, theme::minimize_button(), b.hovered == Hit::Minimize);
-    window_button(b, lay.maximize, theme::maximize_button(), b.hovered == Hit::Maximize);
-
-    b.canvas.push_clip(geom::rect(0.0, lay.tab(0).y - 4.0, lay.sidebar.w, lay.settings.y - lay.tab(0).y));
-    for i in 0..b.tabs.len() {
-        tab_tile(b, lay, i, now);
-    }
-    hover_tile(b, lay.new_tab, b.hovered == Hit::NewTab);
-    icon_plus(b.canvas, lay.new_tab, theme::icon());
+    let radius : f32 = if b.window.is_maximized() { 0.0 } else { theme::WINDOW_RADIUS };
+    let window_rect : Rect = geom::rect(0.0, 0.0, lay.width, lay.height);
+    backdrop::draw(b.canvas, window_rect, radius);
+    // The toolbar is a darker band over the gradient; the window shape, cut to the
+    // toolbar, keeps the rounded top-right corner.
+    b.canvas.push_clip(lay.toolbar);
+    b.canvas.fill(window_rect, radius, theme::toolbar());
     b.canvas.pop_clip();
 
-    hover_tile(b, lay.settings, b.hovered == Hit::Settings);
-    icon_settings(b.canvas, lay.settings, theme::icon());
-}
+    page(b, lay);
+    toolbar(b, lay);
+    sidebar::draw(b, lay, now);
 
-fn window_button(mut b : Browser, r : Rect, c : Color, hot : bool) -> unit {
-    b.canvas.circle(r.center_x(), r.center_y(), r.w / 2.0, if hot { c } else { color::faded(c, 0.85) });
-}
+    // The site panel hangs under the shield, kept inside the window.
+    let panel_x : f32 = geom::min_f(lay.site_button.x, lay.width - theme::PANEL_WIDTH - 48.0);
+    sites::draw_panel(b, geom::rect(panel_x, lay.site_button.y, lay.site_button.w, lay.site_button.h), lay.height);
+    notes::draw_panel(b, lay.notes_button, lay.width, lay.height);
+    keys::draw_trail(b);
+    toast(b, lay);
+    menu::draw(b, lay.width, lay.height);
+    prompt::draw(b, lay.width, lay.height);
+    tooltip(b);
 
-fn hover_tile(mut b : Browser, r : Rect, hot : bool) -> unit {
-    if hot {
-        b.canvas.fill(r, theme::TAB_RADIUS, theme::surface_hover());
-    }
-}
-
-fn tab_tile(mut b : Browser, lay : Layout, i : usize, now : f32) -> unit {
-    let t : Tab = b.tabs[i];
-    let tile : Rect = lay.tab(i);
-    let is_active : bool = i == b.active;
-    let hovered : bool = b.hovered == Hit::Tab(i) or b.hovered == Hit::TabClose(i);
-
-    if is_active {
-        b.canvas.fill(tile, theme::TAB_RADIUS, theme::surface_active());
-        // Accent marker on the sidebar's left edge.
-        b.canvas.fill(geom::rect(0.0, tile.center_y() - 10.0, 3.0, 20.0), 1.5, theme::accent());
-    } elif t.hover.value > 0.0 {
-        b.canvas.fill(tile, theme::TAB_RADIUS, color::faded(theme::surface_hover(), t.hover.value));
-    }
-
-    let icon : Rect = tile.centered(theme::FAVICON_SIZE, theme::FAVICON_SIZE);
-    if t.has_favicon {
-        b.canvas.image(t.favicon, icon, 4.0, 1.0);
-    } else {
-        letter_icon(b, icon, t);
-    }
-
-    if t.loading {
-        // Spinner around the icon; the turning arc shows progress is happening.
-        let start : f32 = now * 5.0;
-        b.canvas.arc(tile.center_x(), tile.center_y(), tile.w / 2.0 - 3.0, start, start + PI * 1.2, 2.0, theme::accent());
-    }
-
-    if hovered {
-        let badge : Rect = lay.tab_close(i);
-        let hot : bool = b.hovered == Hit::TabClose(i);
-        b.canvas.circle(badge.center_x(), badge.center_y(), badge.w / 2.0, if hot { theme::close_button() } else { theme::tooltip() });
-        icon_cross(b.canvas, badge.centered(6.0, 6.0), theme::text(), 1.4);
-    }
-}
-
-// Placeholder icon: the first letter of the page's host on an accent tile.
-fn letter_icon(mut b : Browser, r : Rect, t : Tab) -> unit {
-    b.canvas.fill(r, 5.0, if t.is_blank() { theme::surface() } else { theme::accent_2() });
-    let label : str = if t.is_blank() { "+" } else { first_letter(address::display(t.url)) };
-    let size : f32 = 12.0;
-    let w : f32 = b.canvas.measure(theme::FONT_UI, label, size);
-    let base : f32 = b.canvas.baseline(theme::FONT_UI, r.center_y(), size);
-    b.canvas.text(theme::FONT_UI, label, r.center_x() - w / 2.0, base, size, theme::text());
-}
-
-fn first_letter(text : str) -> str {
-    let mut start : usize = 0;
-    if address::starts_with(text, "www.") {
-        start = 4;
-    }
-    if start >= text.len() {
-        return "?";
-    }
-    let mut end : usize = start;
-    let cp : u32 = text::next_char(text, end);
-    if cp >= 'a' as u32 and cp <= 'z' as u32 {
-        return f"{(cp - 32) as u8 as char}";
-    }
-    text[start..end]
+    b.canvas.end();
 }
 
 // --- toolbar ---------------------------------------------------------------------------
 
 fn toolbar(mut b : Browser, lay : Layout) -> unit {
     let t : Tab = b.tabs[b.active];
+    let can_back : bool = t.can_go_back or not t.is_web() or t.reader;
 
-    hover_button(b, lay.back, b.hovered == Hit::Back and t.can_go_back);
-    icon_chevron(b.canvas, lay.back, -1.0, if t.can_go_back { theme::icon() } else { theme::icon_disabled() });
+    hover_button(b, lay.back, b.hovered == Hit::Back and can_back);
+    icons::chevron(b.canvas, lay.back, -1.0, if can_back { theme::icon() } else { theme::icon_disabled() });
     hover_button(b, lay.forward, b.hovered == Hit::Forward and t.can_go_forward);
-    icon_chevron(b.canvas, lay.forward, 1.0, if t.can_go_forward { theme::icon() } else { theme::icon_disabled() });
+    icons::chevron(b.canvas, lay.forward, 1.0, if t.can_go_forward { theme::icon() } else { theme::icon_disabled() });
     hover_button(b, lay.reload, b.hovered == Hit::Reload);
     if t.loading {
-        icon_cross(b.canvas, lay.reload.centered(10.0, 10.0), theme::icon(), 1.8);
+        icons::cross(b.canvas, lay.reload.centered(10.0, 10.0), theme::icon(), 1.8);
     } else {
-        icon_reload(b.canvas, lay.reload, theme::icon());
+        icons::reload(b.canvas, lay.reload, theme::icon());
     }
 
     address_bar(b, lay);
+    if t.is_web() and t.url.len() > 0 {
+        page_buttons(b, lay, t);
+    }
 }
 
 fn hover_button(mut b : Browser, r : Rect, hot : bool) -> unit {
@@ -164,18 +100,18 @@ fn hover_button(mut b : Browser, r : Rect, hot : bool) -> unit {
 fn address_bar(mut b : Browser, lay : Layout) -> unit {
     let r : Rect = lay.address;
     let focused : bool = b.address.focused;
-    let bg : Color = if focused { theme::surface() } elif b.hovered == Hit::Address { color::mix(theme::toolbar(), theme::surface(), 0.8) } else { theme::toolbar() };
+    let bg : Color = if focused { theme::field_focus() } elif b.hovered == Hit::Address { theme::field_hover() } else { theme::field() };
     if focused {
         b.canvas.fill_bordered(r, theme::URLBAR_RADIUS, bg, 1.5, theme::accent());
     } else {
-        b.canvas.fill_bordered(r, theme::URLBAR_RADIUS, bg, 1.0, theme::border());
+        b.canvas.fill_bordered(r, theme::URLBAR_RADIUS, bg, 1.0, theme::field_border());
     }
 
     let size : f32 = theme::FONT_SIZE;
-    let x : f32 = r.x + 14.0;
+    let x : f32 = r.x + 11.0;
     let base : f32 = b.canvas.baseline(theme::FONT_UI, r.center_y(), size);
-    let inner : Rect = geom::rect(r.x + 8.0, r.y, r.w - 16.0, r.h);
-    b.canvas.push_clip(inner);
+    let text_area : Rect = lay.address_text;
+    b.canvas.push_clip(geom::rect(text_area.x + 8.0, text_area.y, text_area.w - 8.0, text_area.h));
 
     let value : str = b.address.text;
     if value.len() == 0 and not focused {
@@ -184,15 +120,78 @@ fn address_bar(mut b : Browser, lay : Layout) -> unit {
         if b.address.has_selection() {
             let sx : f32 = x + b.canvas.measure(theme::FONT_UI, value[0..b.address.selection_start()], size);
             let ex : f32 = x + b.canvas.measure(theme::FONT_UI, value[0..b.address.selection_end()], size);
-            b.canvas.fill(geom::rect(sx, r.center_y() - 10.0, ex - sx, 20.0), 3.0, theme::selection());
+            b.canvas.fill(geom::rect(sx, r.center_y() - 9.0, ex - sx, 18.0), 3.0, theme::selection());
         }
         b.canvas.text(theme::FONT_UI, value, x, base, size, theme::text());
         let cx : f32 = x + b.canvas.measure(theme::FONT_UI, value[0..b.address.cursor], size);
-        b.canvas.fill(geom::rect(cx, r.center_y() - 9.0, 1.5, 18.0), 0.75, theme::accent());
+        b.canvas.fill(geom::rect(cx, r.center_y() - 8.0, 1.5, 16.0), 0.75, theme::accent());
     } else {
         b.canvas.text(theme::FONT_UI, value, x, base, size, theme::text());
     }
-    b.canvas.pop_clip();    engine_badge(b, r);
+    b.canvas.pop_clip();
+    engine_badge(b, text_area);
+}
+
+// Shield (site settings, with the blocked count), reader mode and notes.
+fn page_buttons(mut b : Browser, lay : Layout, t : Tab) -> unit {
+    if t.logins > 0 {
+        bar_button(b, lay.login_button, actions::LOGINS_MENU, false, "Zapisane hasła tej strony");
+        passwords::key_icon(b, lay.login_button.center_x() - 1.5, lay.login_button.center_y(), theme::icon());
+    }
+    let sites_open : bool = b.sites.panel_open;
+    bar_button(b, lay.site_button, actions::SITE_PANEL, sites_open, "Ustawienia tej strony");
+    icons::shield(b.canvas, lay.site_button.centered(16.0, 16.0), if t.blocked > 0 { theme::success() } else { theme::icon() });
+    if t.blocked_label.len() > 0 {
+        badge(b, lay.site_button, t.blocked_label, theme::success());
+    }
+
+    bar_button(b, lay.reader_button, actions::READER, t.reader, "Tryb czytelnika (F9)");
+    icons::book(b.canvas, lay.reader_button.centered(16.0, 16.0), if t.reader { theme::accent() } else { theme::icon() });
+
+    let notes_open : bool = b.notes.panel_open;
+    bar_button(b, lay.notes_button, actions::NOTES_PANEL, notes_open, "Notatki tej strony");
+    let count : usize = b.notes.page.len();
+    icons::note(b.canvas, lay.notes_button.centered(16.0, 16.0), if count > 0 { theme::warning() } else { theme::icon() });
+    if count > 0 {
+        badge(b, lay.notes_button, count_label(count), theme::warning());
+    }
+}
+
+fn bar_button(mut b : Browser, r : Rect, action : i32, on : bool, tip : str) -> unit {
+    let hot : bool = ui::is_hot(b, action, 0);
+    if on {
+        b.canvas.fill(r, theme::BUTTON_RADIUS, theme::surface_active());
+    } elif hot {
+        b.canvas.fill(r, theme::BUTTON_RADIUS, theme::surface_hover());
+    }
+    if hot {
+        b.tip_text = tip;
+        b.tip_anchor = r;
+    }
+    ui::zone(b, r, action, 0);
+}
+
+// A small number in the button's top-right corner.
+fn badge(mut b : Browser, button : Rect, label : str, c : Color) -> unit {
+    let size : f32 = theme::SMALL_FONT_SIZE - 3.0;
+    let w : f32 = geom::max_f(ui::text_width(b, label, size) + 6.0, 12.0);
+    let r : Rect = geom::rect(button.right() - w + 3.0, button.y - 2.0, w, 12.0);
+    b.canvas.fill(r, 6.0, c);
+    ui::label_centered(b, r.inset(-4.0), label, size, theme::background());
+}
+
+// Text for small counts without building a new string every frame.
+fn count_label(n : usize) -> str {
+    if n == 1 { return "1"; }
+    if n == 2 { return "2"; }
+    if n == 3 { return "3"; }
+    if n == 4 { return "4"; }
+    if n == 5 { return "5"; }
+    if n == 6 { return "6"; }
+    if n == 7 { return "7"; }
+    if n == 8 { return "8"; }
+    if n == 9 { return "9"; }
+    "9+"
 }
 
 // The stub engine draws test patterns instead of pages; say so, so a stub build is
@@ -211,14 +210,24 @@ fn engine_badge(mut b : Browser, bar : Rect) -> unit {
 
 // --- page --------------------------------------------------------------------------------
 
-fn page(mut b : Browser, lay : Layout, now : f32) -> unit {
+fn page(mut b : Browser, lay : Layout) -> unit {
     let r : Rect = lay.content;
     let t : Tab = b.tabs[b.active];
     b.canvas.shadow(r.offset(0.0, 2.0), theme::CONTENT_RADIUS, 10.0, theme::shadow());
 
+    if not t.is_web() {
+        screens::draw(b, t.page, r);
+        return;
+    }
     if t.is_blank() {
         start_screen(b, r);
-    } elif b.has_content {
+        return;
+    }
+    if t.reader {
+        reader::draw(b, r);
+        return;
+    }
+    if b.has_content {
         let frame : Texture = b.content;      // a copy: `b` cannot be both receiver and argument
         b.canvas.image(frame, r, theme::CONTENT_RADIUS, 1.0);
     } else {
@@ -232,6 +241,8 @@ fn page(mut b : Browser, lay : Layout, now : f32) -> unit {
         b.canvas.fill(geom::rect(r.x, r.y, w, 3.0), 1.5, theme::accent());
         b.canvas.pop_clip();
     }
+    sites::draw_permission_bar(b, r);
+    passwords::draw_offer_bar(b, r, r.y + if t.permission != 0 { 70.0 } else { 12.0 });
 
     if b.status.len() > 0 {
         let size : f32 = theme::SMALL_FONT_SIZE;
@@ -247,81 +258,49 @@ fn page(mut b : Browser, lay : Layout, now : f32) -> unit {
 
 // What an empty tab shows. TODO(ui): bring back the galaxy home page of the first LumiWeb.
 fn start_screen(mut b : Browser, r : Rect) -> unit {
-    b.canvas.fill(r, theme::CONTENT_RADIUS, theme::surface());
+    backdrop::card(b.canvas, r, theme::CONTENT_RADIUS);
     let title : str = "LumiWeb";
     let size : f32 = 34.0;
     let w : f32 = b.canvas.measure(theme::FONT_UI, title, size);
     b.canvas.text(theme::FONT_UI, title, r.center_x() - w / 2.0, r.center_y() - 6.0, size, theme::text());
-    let hint : str = f"silnik: {b.engine_name}  ·  Ctrl+L adres  ·  Ctrl+T nowa karta";
+    let hint : str = "Ctrl+L adres  ·  Ctrl+T nowa karta  ·  Ctrl+H historia  ·  Ctrl+J pobrane";
     let hw : f32 = b.canvas.measure(theme::FONT_UI, hint, theme::SMALL_FONT_SIZE);
     b.canvas.text(theme::FONT_UI, hint, r.center_x() - hw / 2.0, r.center_y() + 24.0, theme::SMALL_FONT_SIZE, theme::text_dim());
 }
 
-// Tab title next to the hovered tab icon.
-fn tooltip(mut b : Browser, lay : Layout) -> unit {
-    let mut index : usize = 0;
-    let mut found : bool = false;
-    for i in 0..b.tabs.len() {
-        if b.hovered == Hit::Tab(i) {
-            index = i;
-            found = true;
-        }
-    }
-    if not found {
+// --- overlays ----------------------------------------------------------------------------
+
+// The latest short message, bottom centre, until it expires.
+fn toast(mut b : Browser, lay : Layout) -> unit {
+    if b.toast.len() == 0 or window::time() >= b.toast_until {
         return;
     }
-    let label : str = b.tabs[index].label();
+    let message : str = b.toast;
+    let size : f32 = theme::FONT_SIZE;
+    let w : f32 = geom::min_f(ui::text_width(b, message, size) + 32.0, lay.content.w - 40.0);
+    let r : Rect = geom::rect(lay.content.center_x() - w / 2.0, lay.content.bottom() - 64.0, w, 36.0);
+    ui::panel(b, r);
+    ui::label_centered(b, r.inset(14.0), message, size, theme::text());
+}
+
+// The tooltip something asked for while drawing (b.tip_text at b.tip_anchor).
+fn tooltip(mut b : Browser) -> unit {
+    if b.tip_text.len() == 0 or b.menu.open or b.prompt.open {
+        return;
+    }
+    let label : str = b.tip_text;
+    let tile : Rect = b.tip_anchor;
     let size : f32 = theme::SMALL_FONT_SIZE;
-    let max_w : f32 = 320.0;
-    let text_w : f32 = geom::min_f(b.canvas.measure(theme::FONT_UI, label, size), max_w);
-    let tile : Rect = lay.tab(index);
-    let r : Rect = geom::rect(tile.right() + 12.0, tile.center_y() - 14.0, text_w + 22.0, 28.0);
+    let text_w : f32 = geom::min_f(b.canvas.measure(theme::FONT_UI, label, size), 320.0);
+    let w : f32 = text_w + 22.0;
+    // Right of sidebar tiles; under toolbar buttons.
+    let beside : bool = tile.x < theme::SIDEBAR_EXPANDED and tile.y > theme::TOOLBAR_HEIGHT - 4.0;
+    let x : f32 = if beside { tile.right() + 12.0 } else { geom::min_f(tile.center_x() - w / 2.0, b.layout().width - w - 8.0) };
+    let y : f32 = if beside { tile.center_y() - 14.0 } else { tile.bottom() + 8.0 };
+    let r : Rect = geom::rect(x, y, w, 28.0);
     b.canvas.shadow(r.offset(0.0, 3.0), 8.0, 8.0, theme::shadow());
     b.canvas.fill_bordered(r, 8.0, theme::tooltip(), 1.0, theme::border());
     b.canvas.push_clip(r.inset(8.0));
     b.canvas.text(theme::FONT_UI, label, r.x + 11.0, b.canvas.baseline(theme::FONT_UI, r.center_y(), size), size, theme::text());
     b.canvas.pop_clip();
-}
-
-// --- icons (drawn from lines, so they scale) -----------------------------------------------
-
-// `direction` -1 = pointing left (back), 1 = right (forward).
-fn icon_chevron(mut c : Canvas, r : Rect, direction : f32, col : Color) -> unit {
-    let cx : f32 = r.center_x();
-    let cy : f32 = r.center_y();
-    // The tip points in `direction`.
-    c.line(cx - 3.0 * direction, cy - 6.0, cx + 3.0 * direction, cy, 2.0, col);
-    c.line(cx + 3.0 * direction, cy, cx - 3.0 * direction, cy + 6.0, 2.0, col);
-}
-
-fn icon_reload(mut c : Canvas, r : Rect, col : Color) -> unit {
-    let cx : f32 = r.center_x();
-    let cy : f32 = r.center_y();
-    c.arc(cx, cy, 6.5, -PI * 0.35, PI * 1.45, 1.8, col);
-    // Arrow head at the arc's start (top right).
-    c.line(cx + 4.2, cy - 8.6, cx + 5.4, cy - 4.4, 1.8, col);
-    c.line(cx + 5.4, cy - 4.4, cx + 1.2, cy - 3.6, 1.8, col);
-}
-
-fn icon_plus(mut c : Canvas, r : Rect, col : Color) -> unit {
-    c.line(r.center_x() - 7.0, r.center_y(), r.center_x() + 7.0, r.center_y(), 2.0, col);
-    c.line(r.center_x(), r.center_y() - 7.0, r.center_x(), r.center_y() + 7.0, 2.0, col);
-}
-
-fn icon_cross(mut c : Canvas, r : Rect, col : Color, width : f32) -> unit {
-    c.line(r.x, r.y, r.right(), r.bottom(), width, col);
-    c.line(r.right(), r.y, r.x, r.bottom(), width, col);
-}
-
-// Three sliders.
-fn icon_settings(mut c : Canvas, r : Rect, col : Color) -> unit {
-    let x0 : f32 = r.center_x() - 8.0;
-    let x1 : f32 = r.center_x() + 8.0;
-    let knobs : [f32; 3] = [4.0, -3.0, 2.0];
-    for i in 0..3 {
-        let y : f32 = r.center_y() + (i as f32 - 1.0) * 6.0;
-        c.line(x0, y, x1, y, 1.6, col);
-        c.circle(r.center_x() + knobs[i], y, 2.6, theme::sidebar());
-        c.circle(r.center_x() + knobs[i], y, 2.6 - 0.8, col);
-    }
 }

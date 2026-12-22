@@ -1,0 +1,114 @@
+// browser::smooth — smooth scrolling for mouse wheels, as Firefox does it.
+//
+// A notch of a mouse wheel is 48 px at once; applied in one frame the page jumps.
+// Here a notch only adds to what is left to scroll, and every loop turn hands the
+// target a share of it that shrinks exponentially, so the movement starts fast and
+// eases out over about SETTLE seconds; quick notches add up instead of queuing.
+// Touchpads already send small pixel steps: those go straight through.
+//
+// A target is where the wheel was: the page (to the engine, at the mouse position),
+// the sidebar, a LumiWeb screen or the reader. Turning the wheel over another target
+// first finishes the previous one.
+
+use crate::browser::reader;
+use crate::browser::screens;
+use crate::browser::sidebar;
+use crate::browser::state::Browser;
+use crate::browser::web;
+
+extern fn expf(x : f32) -> f32;
+
+public const TARGET_NONE : i32 = 0;
+public const TARGET_PAGE : i32 = 1;
+public const TARGET_SIDEBAR : i32 = 2;
+public const TARGET_SCREEN : i32 = 3;
+public const TARGET_READER : i32 = 4;
+
+// Time constant of the easing: about 3× this to settle (≈ 150 ms, like Firefox).
+const TAU : f32 = 0.05;
+// Below this much left (logical px), the rest is applied at once.
+const DONE : f32 = 0.5;
+
+public struct Smooth {
+    target : i32,
+    left_x : f32,
+    left_y : f32,
+    // Page target: the mouse position, logical px relative to the content area.
+    at_x : f32,
+    at_y : f32,
+}
+
+public fn new() -> Smooth = Smooth { target: TARGET_NONE, left_x: 0.0, left_y: 0.0, at_x: 0.0, at_y: 0.0 };
+
+// A wheel event for `target`. `lines`: from a mouse wheel's notches (smoothed);
+// otherwise applied at once. (at_x, at_y): for the page, where the mouse is.
+public fn wheel(mut b : Browser, target : i32, dx : f32, dy : f32, lines : bool, at_x : f32, at_y : f32) -> unit {
+    if b.smooth.target != target {
+        finish(b);
+    }
+    if not lines {
+        apply(b, target, dx, dy, at_x, at_y);
+        return;
+    }
+    b.smooth.target = target;
+    b.smooth.left_x += dx;
+    b.smooth.left_y += dy;
+    b.smooth.at_x = at_x;
+    b.smooth.at_y = at_y;
+}
+
+// Each loop turn: hands out the next share. Returns whether scrolling goes on.
+public fn step(mut b : Browser, dt : f32) -> bool {
+    let target : i32 = b.smooth.target;
+    if target == TARGET_NONE {
+        return false;
+    }
+    let share : f32 = 1.0 - expf(-dt / TAU);
+    let mut dx : f32 = b.smooth.left_x * share;
+    let mut dy : f32 = b.smooth.left_y * share;
+    if abs(b.smooth.left_x - dx) < DONE and abs(b.smooth.left_y - dy) < DONE {
+        dx = b.smooth.left_x;
+        dy = b.smooth.left_y;
+        b.smooth.target = TARGET_NONE;
+    }
+    b.smooth.left_x -= dx;
+    b.smooth.left_y -= dy;
+    let at_x : f32 = b.smooth.at_x;
+    let at_y : f32 = b.smooth.at_y;
+    apply(b, target, dx, dy, at_x, at_y);
+    b.smooth.target != TARGET_NONE
+}
+
+// Applies whatever is left at once.
+fn finish(mut b : Browser) -> unit {
+    let target : i32 = b.smooth.target;
+    if target != TARGET_NONE {
+        let left_x : f32 = b.smooth.left_x;
+        let left_y : f32 = b.smooth.left_y;
+        let at_x : f32 = b.smooth.at_x;
+        let at_y : f32 = b.smooth.at_y;
+        apply(b, target, left_x, left_y, at_x, at_y);
+    }
+    b.smooth.target = TARGET_NONE;
+    b.smooth.left_x = 0.0;
+    b.smooth.left_y = 0.0;
+}
+
+fn apply(mut b : Browser, target : i32, dx : f32, dy : f32, at_x : f32, at_y : f32) -> unit {
+    if dx == 0.0 and dy == 0.0 {
+        return;
+    }
+    if target == TARGET_PAGE {
+        // The engine takes physical pixels.
+        let s : f32 = b.window.scale();
+        web::wheel(b.active_view(), dx * s, dy * s, at_x * s, at_y * s);
+    } elif target == TARGET_SIDEBAR {
+        sidebar::scroll_by(b, dy);
+    } elif target == TARGET_SCREEN {
+        screens::scroll_by(b, dy);
+    } elif target == TARGET_READER {
+        reader::scroll_by(b, dy);
+    }
+}
+
+fn abs(v : f32) -> f32 = if v < 0.0 { -v } else { v };

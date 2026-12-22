@@ -282,6 +282,16 @@ pub extern "C" fn lg_window_width(window: u32) -> u32 { with_window(window, |w| 
 pub extern "C" fn lg_window_height(window: u32) -> u32 { with_window(window, |w| w.window.inner_size().height) }
 #[no_mangle]
 pub extern "C" fn lg_window_scale(window: u32) -> f32 { with_window(window, |w| w.window.scale_factor() as f32) }
+/// Refresh rate of the monitor the window is on, in Hz (60 when unknown).
+#[no_mangle]
+pub extern "C" fn lg_window_refresh_hz(window: u32) -> f32 {
+    with_window(window, |w| {
+        w.window
+            .current_monitor()
+            .and_then(|m| m.refresh_rate_millihertz())
+            .map_or(60.0, |mhz| (mhz as f32 / 1000.0).clamp(24.0, 500.0))
+    })
+}
 #[no_mangle]
 pub extern "C" fn lg_window_is_maximized(window: u32) -> u32 { with_window(window, |w| w.window.is_maximized() as u32) }
 

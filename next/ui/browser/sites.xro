@@ -1,0 +1,344 @@
+// browser::sites — per-site settings and permission prompts.
+//
+// A setting is a small number under a key, per domain (and its subdomains),
+// stored by lumicore (db::site_*) and handed to the engine
+// (web::set_site_setting), which enforces it: JavaScript, the built-in blocker,
+// canvas read-back, navigator.clipboard and WebRTC in the engine itself; camera,
+// microphone, location and notifications by answering the page's requests,
+// asking the user (the permission bar) when the site has no setting.
+//
+// Shown in three places: the shield button's panel (the current site), the
+// screen lumi://strony (every site with settings), and the permission bar.
+
+use import gfx::geom;
+use import gfx::geom::Rect;
+use crate::browser::actions;
+use crate::browser::cookies;
+use crate::browser::passwords;
+use crate::browser::db;
+use crate::browser::db::Rows;
+use crate::browser::state::Browser;
+use crate::browser::strings;
+use crate::browser::tab::Tab;
+use crate::browser::theme;
+use crate::browser::ui;
+use crate::browser::web;
+use crate::browser::web::WebEvent;
+
+// --- the keys ------------------------------------------------------------------------------
+
+public const KEY_COUNT : usize = 9;
+
+public fn key_name(k : usize) -> str {
+    if k == 0 { return "js"; }
+    if k == 1 { return "blocker"; }
+    if k == 2 { return "camera"; }
+    if k == 3 { return "microphone"; }
+    if k == 4 { return "geolocation"; }
+    if k == 5 { return "notifications"; }
+    if k == 6 { return "canvas"; }
+    if k == 7 { return "clipboard"; }
+    "webrtc"
+}
+
+fn key_index(name : str) -> usize? {
+    for k in 0..KEY_COUNT {
+        if key_name(k) == name {
+            return some(k);
+        }
+    }
+    none
+}
+
+public fn key_label(k : usize) -> str {
+    if k == 0 { return "JavaScript"; }
+    if k == 1 { return "Bloker reklam i śledzenia"; }
+    if k == 2 { return "Kamera"; }
+    if k == 3 { return "Mikrofon"; }
+    if k == 4 { return "Lokalizacja"; }
+    if k == 5 { return "Powiadomienia"; }
+    if k == 6 { return "Odczyt obrazu canvas"; }
+    if k == 7 { return "Schowek (dla skryptów)"; }
+    "WebRTC (może zdradzić IP)"
+}
+
+// The choices of a key, as segment labels; their values are option_value.
+fn options(k : usize) -> [str] {
+    if k == 0 or k == 1 { return ["Włączony", "Wyłączony"]; }
+    if k >= 2 and k <= 5 { return ["Pytaj", "Zezwól", "Blokuj"]; }
+    if k == 8 { return ["Blokuj", "Zezwól"]; }
+    ["Zezwól", "Blokuj"]
+}
+
+// Stored value of a key's option (0 is always the default).
+fn option_value(k : usize, option : i64) -> i64 {
+    if k >= 2 and k <= 5 { return option; }                       // ask, allow, block
+    if k == 8 { return if option == 1 { web::SITE_ALLOW as i64 } else { 0 }; }
+    if option == 1 { web::SITE_BLOCK as i64 } else { 0 }
+}
+
+fn option_of(k : usize, value : i64) -> usize {
+    let n : usize = options(k).len();
+    for i in 0..n {
+        if option_value(k, i as i64) == value {
+            return i;
+        }
+    }
+    0
+}
+
+// What a stored value means, for the list screen.
+fn value_label(k : usize, value : i64) -> str {
+    let labels : [str] = options(k);
+    labels[option_of(k, value)]
+}
+
+// Changing these only affects the page after a reload.
+fn needs_reload(k : usize) -> bool = k == 0 or k == 1 or k == 6 or k == 7 or k == 8;
+
+// --- state ---------------------------------------------------------------------------------
+
+public struct Item {
+    public domain : str,
+    public key : str,
+    public value : i64,
+    public text : str,               // "Kamera: Zezwól"
+}
+
+public struct Sites {
+    public panel_open : bool,
+    public panel_domain : str,
+    public panel_values : [i64],     // per key, for panel_domain
+    public panel_rect : Rect,
+    public items : [Item],
+}
+
+public fn new() -> Sites = Sites { panel_open: false, panel_domain: "", panel_values: [], panel_rect: geom::rect(0.0, 0.0, 0.0, 0.0), items: [] };
+
+// At start: every stored setting goes to the engine.
+public fn load_all() -> unit {
+    let rows : Rows = db::site_list();
+    for r in 0..rows.count {
+        web::set_site_setting(rows.text(r, 0), rows.text(r, 1), rows.int(r, 2) as i32);
+    }
+    rows.free();
+}
+
+fn store(domain : str, key : str, value : i64) -> unit {
+    db::site_set(domain, key, value);
+    web::set_site_setting(domain, key, value as i32);
+}
+
+// --- the panel (shield button) ---------------------------------------------------------------
+
+public fn toggle_panel(mut b : Browser) -> unit {
+    if b.sites.panel_open {
+        b.sites.panel_open = false;
+        return;
+    }
+    let t : Tab = b.tabs[b.active];
+    let domain : str = db::domain(t.url);
+    if not t.is_web() or domain.len() == 0 {
+        b.show_toast("Ustawienia dotyczą stron internetowych.");
+        return;
+    }
+    b.close_overlays();
+    b.sites.panel_open = true;
+    b.sites.panel_domain = domain;
+    let mut values : [i64] = [];
+    for k in 0..KEY_COUNT {
+        values.push(db::site_get(domain, key_name(k)));
+    }
+    b.sites.panel_values = values;
+}
+
+// Choice `option` of key `k` was clicked in the panel.
+public fn set_from_panel(mut b : Browser, k : usize, option : i64) -> unit {
+    if k >= KEY_COUNT or b.sites.panel_values.len() != KEY_COUNT {
+        return;
+    }
+    let domain : str = b.sites.panel_domain;
+    let value : i64 = option_value(k, option);
+    store(domain, key_name(k), value);
+    b.sites.panel_values[k] = value;
+    if needs_reload(k) {
+        b.reload_tabs_of(domain);
+    }
+}
+
+const PANEL_ROW : f32 = 40.0;
+
+public fn draw_panel(mut b : Browser, anchor : Rect, height : f32) -> unit {
+    if not b.sites.panel_open {
+        return;
+    }
+    let w : f32 = theme::PANEL_WIDTH + 40.0;
+    let h : f32 = 86.0 + PANEL_ROW * KEY_COUNT as f32 + 50.0;
+    let r : Rect = geom::rect(anchor.x, anchor.bottom() + 6.0, w, geom::min_f(h, height - anchor.bottom() - 12.0));
+    b.sites.panel_rect = r;
+    ui::panel(b, r);
+    ui::zone(b, r, actions::SWALLOW, 0);
+    b.canvas.push_clip(r);
+    let x : f32 = r.x + 16.0;
+    let domain : str = b.sites.panel_domain;
+    b.canvas.text(theme::FONT_UI, domain, x, r.y + 28.0, theme::FONT_SIZE + 2.0, theme::text());
+    let blocked : u32 = b.tabs[b.active].blocked;
+    let info : str = if blocked == 0 { "Na tej stronie nic nie zablokowano." }
+        else { f"Zablokowano na tej stronie: {blocked} {strings::plural(blocked as i64, "żądanie", "żądania", "żądań")}" };
+    b.canvas.text(theme::FONT_UI, info, x, r.y + 48.0, theme::SMALL_FONT_SIZE, theme::text_dim());
+
+    let mut y : f32 = r.y + 66.0;
+    for k in 0..KEY_COUNT {
+        let label : str = key_label(k);
+        ui::label(b, geom::rect(x, y, 150.0, 30.0), label, theme::SMALL_FONT_SIZE + 1.0, theme::text());
+        let opts : [str] = options(k);
+        let selected : usize = option_of(k, b.sites.panel_values[k]);
+        let seg_w : f32 = 70.0 * opts.len() as f32;
+        ui::segments(b, geom::rect(r.right() - 16.0 - seg_w, y + 1.0, seg_w, 28.0), opts, selected,
+            actions::SITE_SET, actions::pack(k as i64, 0));
+        y += PANEL_ROW;
+    }
+    let label : str = "Wszystkie ustawienia stron";
+    let bw : f32 = ui::button_width(b, label);
+    ui::button(b, geom::rect(r.right() - 16.0 - bw, y + 6.0, bw, 28.0), label, actions::OPEN_SITES, 0, false);
+    b.canvas.pop_clip();
+}
+
+// --- the screen (lumi://strony) ------------------------------------------------------------------
+
+public fn refresh(mut b : Browser) -> unit {
+    let rows : Rows = db::site_list();
+    let mut items : [Item] = [];
+    for r in 0..rows.count {
+        let key : str = rows.text(r, 1);
+        let value : i64 = rows.int(r, 2);
+        let text : str = match key_index(key) {
+            some(k) => f"{key_label(k)}: {value_label(k, value)}",
+            none => if key == cookies::RULE_KEY { f"Ciasteczka: {cookies::rule_label(value)}" }
+                elif key == passwords::NEVER_KEY { "Hasła: nie proponuj zapisu" } else { f"{key}: {value}" },
+        };
+        items.push(Item { domain: rows.text(r, 0), key, value, text });
+    }
+    rows.free();
+    b.sites.items = items;
+    b.dirty = true;
+}
+
+public fn reset_row(mut b : Browser, row : i64) -> unit {
+    if row < 0 or row as usize >= b.sites.items.len() {
+        return;
+    }
+    let item : Item = b.sites.items[row as usize];
+    store(item.domain, item.key, 0);
+    refresh(b);
+}
+
+public fn reset_domain_of_row(mut b : Browser, row : i64) -> unit {
+    if row < 0 or row as usize >= b.sites.items.len() {
+        return;
+    }
+    let domain : str = b.sites.items[row as usize].domain;
+    for k in 0..b.sites.items.len() {
+        let item : Item = b.sites.items[k];
+        if item.domain == domain {
+            web::set_site_setting(item.domain, item.key, 0);
+        }
+    }
+    db::site_reset(domain);
+    b.show_toast(f"Przywrócono domyślne ustawienia: {domain}");
+    refresh(b);
+}
+
+public fn draw(mut b : Browser, column : Rect, top : f32) -> f32 {
+    let x : f32 = column.x;
+    let w : f32 = column.w;
+    let mut y : f32 = top + 22.0;
+    ui::heading(b, x, y, "Ustawienia stron");
+    y += 22.0;
+    b.canvas.text(theme::FONT_UI, "Ustawienia zmienia się przyciskiem z tarczą obok adresu. Tu są wszystkie zmienione.",
+        x, y, theme::SMALL_FONT_SIZE, theme::text_dim());
+    y += 24.0;
+    let count : usize = b.sites.items.len();
+    if count == 0 {
+        b.canvas.text(theme::FONT_UI, "Żadna strona nie ma jeszcze własnych ustawień.", x, y + 16.0, theme::FONT_SIZE, theme::text_dim());
+        return y + 40.0;
+    }
+    let mut last_domain : str = "";
+    for k in 0..count {
+        let item : Item = b.sites.items[k];
+        if item.domain != last_domain {
+            last_domain = item.domain;
+            y += 14.0;
+            b.canvas.text(theme::FONT_UI, item.domain, x, y + 16.0, theme::FONT_SIZE + 1.0, theme::text());
+            let label : str = "Przywróć domyślne";
+            let bw : f32 = ui::button_width(b, label);
+            ui::button(b, geom::rect(x + w - bw, y, bw, 26.0), label, actions::SITE_RESET_DOMAIN, k as i64, false);
+            y += 32.0;
+        }
+        let r : Rect = geom::rect(x - 8.0, y, w + 16.0, 30.0);
+        ui::row(b, r, actions::SWALLOW, k as i64, 0);
+        ui::label(b, geom::rect(x + 8.0, y, w - 50.0, 30.0), item.text, theme::FONT_SIZE, theme::text_dim());
+        ui::close_button(b, geom::rect(r.right() - 30.0, y + 4.0, 22.0, 22.0), actions::SITE_RESET_ROW, k as i64);
+        y += 32.0;
+    }
+    y
+}
+
+// --- permission prompts ----------------------------------------------------------------------------
+
+// PERMISSION_REQUEST for tab `i`: text = "<key>\t<domain>", value = request id.
+public fn on_permission(mut b : Browser, i : usize, e : WebEvent) -> unit {
+    // A request still waiting is answered "no" before the next one shows.
+    if b.tabs[i].permission != 0 {
+        web::permission_reply(b.tabs[i].view, b.tabs[i].permission, false);
+    }
+    b.tabs[i].permission = e.value as u32;
+    b.tabs[i].permission_key = strings::before(e.text, "\t");
+    b.tabs[i].permission_domain = strings::after(e.text, "\t");
+}
+
+fn wanted(key : str) -> str {
+    if key == "camera" { return "kamery"; }
+    if key == "microphone" { return "mikrofonu"; }
+    if key == "geolocation" { return "Twojej lokalizacji"; }
+    if key == "notifications" { return "powiadomień"; }
+    key
+}
+
+// The answer to the active tab's request; `remember` stores it for the site.
+public fn answer_permission(mut b : Browser, allow : bool, remember : bool) -> unit {
+    let i : usize = b.active;
+    let t : Tab = b.tabs[i];
+    if t.permission == 0 {
+        return;
+    }
+    web::permission_reply(t.view, t.permission, allow);
+    if remember {
+        store(t.permission_domain, t.permission_key, if allow { web::SITE_ALLOW as i64 } else { web::SITE_BLOCK as i64 });
+    }
+    b.tabs[i].permission = 0;
+}
+
+// The bar over the top of the page while the active tab waits for an answer.
+public fn draw_permission_bar(mut b : Browser, content : Rect) -> unit {
+    let t : Tab = b.tabs[b.active];
+    if t.permission == 0 or not t.is_web() {
+        return;
+    }
+    let r : Rect = geom::rect(content.x + 12.0, content.y + 12.0, content.w - 24.0, 46.0);
+    ui::panel(b, r);
+    ui::zone(b, r, actions::SWALLOW, 0);
+    let text : str = f"{t.permission_domain} chce używać {wanted(t.permission_key)}.";
+    let deny_w : f32 = ui::button_width(b, "Blokuj");
+    let once_w : f32 = ui::button_width(b, "Tylko teraz");
+    let allow_w : f32 = ui::button_width(b, "Zezwól");
+    let mut bx : f32 = r.right() - 10.0 - deny_w;
+    let by : f32 = r.y + 9.0;
+    ui::button(b, geom::rect(bx, by, deny_w, 28.0), "Blokuj", actions::PERM_DENY, 0, false);
+    bx -= 8.0 + once_w;
+    ui::button(b, geom::rect(bx, by, once_w, 28.0), "Tylko teraz", actions::PERM_ALLOW_ONCE, 0, false);
+    bx -= 8.0 + allow_w;
+    ui::button(b, geom::rect(bx, by, allow_w, 28.0), "Zezwól", actions::PERM_ALLOW, 0, true);
+    b.canvas.circle(r.x + 22.0, r.center_y(), 5.0, theme::warning());
+    ui::label(b, geom::rect(r.x + 38.0, r.y, bx - r.x - 48.0, r.h), text, theme::FONT_SIZE, theme::text());
+}

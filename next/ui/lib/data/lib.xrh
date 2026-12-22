@@ -1,0 +1,111 @@
+// data — raw bindings to next/native/lumicore (Rust + SQLite in <profile>/lumiweb.db).
+//
+// Application code uses the browser/ modules (history.xro, sites.xro, notes.xro,
+// downloads.xro), not these functions directly.
+// Same rules as lumigfx: strings go in as (text, len); a returned `str` must be
+// copied at once with f"{...}". Times are Unix seconds.
+//
+// Lists come back as a result set: a handle (u32) whose cells are read with
+// ldb_text/ldb_int and which must be released with ldb_free. Column numbers are
+// listed next to each function returning one.
+
+// --- setup, result sets, helpers ---
+public extern fn ldb_open(profile : str, profile_len : usize, wake : usize) -> u32;   // 1 = ok; wake = lg_wake_callback()
+public extern fn ldb_last_error() -> str;
+public extern fn ldb_rows(set : u32) -> u32;
+public extern fn ldb_text(set : u32, row : u32, col : u32) -> str;
+public extern fn ldb_int(set : u32, row : u32, col : u32) -> i64;
+public extern fn ldb_free(set : u32) -> unit;
+public extern fn ldb_domain(url : str, url_len : usize) -> str;                       // "https://www.a.b/c" -> "a.b"
+public extern fn ldb_now() -> i64;
+public extern fn ldb_format_time(time : i64) -> str;                                  // "2026-12-22 18:05", local time
+public extern fn ldb_write_file(path : str, path_len : usize, data : str, data_len : usize) -> u32;   // 1 = ok
+public extern fn ldb_downloads_dir() -> str;
+// A file written in pieces: begin, any number of appends, end (1 = saved).
+public extern fn ldb_write_begin(path : str, path_len : usize) -> unit;
+public extern fn ldb_write_append(data : str, data_len : usize) -> unit;
+public extern fn ldb_write_end() -> u32;
+
+// --- history ---
+public extern fn ldb_history_add(url : str, url_len : usize, title : str, title_len : usize) -> unit;
+public extern fn ldb_history_set_text(url : str, url_len : usize, body : str, body_len : usize) -> unit;
+// Columns: 0 id, 1 url, 2 title, 3 domain, 4 last visit, 5 visits, 6 snippet ([match]).
+// Empty query = everything; empty domain = any; since/until 0 = no limit; limit 0 = 200.
+public extern fn ldb_history_search(query : str, query_len : usize, domain : str, domain_len : usize,
+                                   since : i64, until : i64, limit : u32) -> u32;
+public extern fn ldb_history_domains(limit : u32) -> u32;                             // 0 domain, 1 pages, 2 last visit
+public extern fn ldb_history_delete(id : i64) -> unit;
+public extern fn ldb_history_delete_domain(domain : str, domain_len : usize) -> unit;
+
+// --- per-domain settings (0 = default) ---
+public extern fn ldb_site_get(domain : str, domain_len : usize, key : str, key_len : usize) -> i64;
+public extern fn ldb_site_set(domain : str, domain_len : usize, key : str, key_len : usize, value : i64) -> unit;
+public extern fn ldb_site_list() -> u32;                                              // 0 domain, 1 key, 2 value
+public extern fn ldb_site_reset(domain : str, domain_len : usize) -> unit;
+
+// --- notes ---
+public extern fn ldb_note_add(url : str, url_len : usize, selector : str, selector_len : usize,
+                             body : str, body_len : usize) -> i64;
+public extern fn ldb_note_update(id : i64, body : str, body_len : usize) -> unit;
+public extern fn ldb_note_delete(id : i64) -> unit;
+public extern fn ldb_notes_for(url : str, url_len : usize) -> u32;                    // 0 id, 1 selector, 2 text, 3 created, 4 updated
+public extern fn ldb_notes_search(query : str, query_len : usize) -> u32;             // 0 id, 1 url, 2 selector, 3 text, 4 updated
+
+// --- downloads ---
+// Empty dir = the user's download folder; empty name = from the URL. Returns the id (0 = failed).
+public extern fn ldb_download_start(url : str, url_len : usize, dir : str, dir_len : usize,
+                                   name : str, name_len : usize) -> i64;
+public extern fn ldb_download_pause(id : i64) -> unit;
+public extern fn ldb_download_resume(id : i64) -> unit;
+public extern fn ldb_download_cancel(id : i64) -> unit;
+public extern fn ldb_download_forget(id : i64) -> unit;                               // off the list; the file stays
+public extern fn ldb_download_verify(id : i64, sha256 : str, sha256_len : usize) -> u32;   // 1 match, 0 differs, 2 unknown
+public extern fn ldb_downloads_set_limit(bytes_per_second : u64) -> unit;             // 0 = unlimited
+public extern fn ldb_downloads_limit() -> u64;
+public extern fn ldb_downloads_changes() -> u32;                                      // grows on every change
+public extern fn ldb_downloads_active() -> u32;
+// Columns: 0 id, 1 url, 2 path, 3 name, 4 size (-1 unknown), 5 received, 6 state
+// (0 queued, 1 running, 2 paused, 3 done, 4 failed, 5 cancelled), 7 speed B/s,
+// 8 sha256, 9 error, 10 created.
+public extern fn ldb_downloads_list() -> u32;
+
+// Browser-wide settings.
+public extern fn ldb_setting_get(key : str, key_len : usize, default : i64) -> i64;
+public extern fn ldb_setting_set(key : str, key_len : usize, value : i64) -> unit;
+
+// Session snapshots: begin, a tab/group call each, end (-> id, 0 = not stored).
+public extern fn ldb_session_begin(label : str, label_len : usize, auto : u32) -> unit;
+public extern fn ldb_session_tab(id : i64, parent : i64, group : i64, collapsed : u32, active : u32, scroll : i64,
+    url : str, url_len : usize, title : str, title_len : usize) -> unit;
+public extern fn ldb_session_group(id : i64, name : str, name_len : usize, color : i64, collapsed : u32) -> unit;
+public extern fn ldb_session_end() -> i64;
+public extern fn ldb_sessions_list() -> u32;
+public extern fn ldb_session_latest() -> i64;
+public extern fn ldb_session_tabs(session : i64) -> u32;
+public extern fn ldb_session_groups(session : i64) -> u32;
+public extern fn ldb_session_rename(session : i64, label : str, label_len : usize) -> unit;
+public extern fn ldb_session_delete(session : i64) -> unit;
+
+public extern fn ldb_history_last_visit(site : str, site_len : usize) -> i64;
+
+// Saved logins (encrypted; see native/lumicore/src/passwords.rs). URLs are reduced to
+// their origin. ldb_pw_password/ldb_pw_generate strings stay valid until the next
+// such call, ldb_pw_forget or ldb_pw_lock (which wipe them).
+public extern fn ldb_pw_state() -> u32;                    // bits: 1 exists, 2 primary password, 4 unlocked
+public extern fn ldb_pw_unlock(primary : str, primary_len : usize) -> u32;
+public extern fn ldb_pw_lock() -> unit;
+public extern fn ldb_pw_forget() -> unit;
+public extern fn ldb_pw_set_primary(old : str, old_len : usize, new : str, new_len : usize) -> u32;
+// 0 locked, 1 new, 2 saved as is, 3 user saved with another password
+public extern fn ldb_pw_check(url : str, url_len : usize, user : str, user_len : usize, password : str, password_len : usize) -> u32;
+public extern fn ldb_pw_save(url : str, url_len : usize, user : str, user_len : usize, password : str, password_len : usize) -> i64;
+public extern fn ldb_pw_update(id : i64, user : str, user_len : usize, password : str, password_len : usize) -> u32;
+public extern fn ldb_pw_delete(id : i64) -> unit;
+public extern fn ldb_pw_used(id : i64) -> unit;
+public extern fn ldb_pw_count(url : str, url_len : usize) -> i64;
+public extern fn ldb_pw_for_site(url : str, url_len : usize) -> u32;    // 0 id, 1 user
+// Columns: 0 id, 1 origin, 2 user, 3 created, 4 changed, 5 used, 6 uses.
+public extern fn ldb_pw_list(query : str, query_len : usize) -> u32;
+public extern fn ldb_pw_password(id : i64) -> str;
+public extern fn ldb_pw_generate(len : u32) -> str;
+public extern fn ldb_pw_reset() -> unit;

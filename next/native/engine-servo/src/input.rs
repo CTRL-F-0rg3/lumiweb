@@ -32,8 +32,10 @@ pub fn mouse_button(button: i32, pressed: bool, x: f32, y: f32) -> Option<InputE
 }
 
 pub fn wheel(dx: f32, dy: f32, x: f32, y: f32) -> InputEvent {
-    // lumigfx: positive dy = towards the top of the page. DOM: positive deltaY = down.
-    let delta = WheelDelta { x: -dx as f64, y: -dy as f64, z: 0.0, mode: WheelMode::DeltaPixel };
+    // Servo's `WheelDelta` uses the same sign as lumigfx (positive dy = wheel turned
+    // away, towards the top of the page); Servo itself negates it into DOM `deltaY`
+    // and into the scroll offset, so it is passed through unchanged.
+    let delta = WheelDelta { x: dx as f64, y: dy as f64, z: 0.0, mode: WheelMode::DeltaPixel };
     InputEvent::Wheel(WheelEvent::new(delta, point(x, y), Modifiers::empty()))
 }
 

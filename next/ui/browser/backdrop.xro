@@ -1,0 +1,73 @@
+// browser::backdrop — the window's background: the theme's gradient with a faint
+// field of stars over it (theme::frame_stops, theme::star).
+//
+// The stars sit on a fixed grid of cells measured from the window's top-left corner,
+// one star at most per cell, placed by a hash of the cell. So they do not move or
+// flicker when the window is resized, and the expanded sidebar (which draws the
+// backdrop again, cut to its strip) shows exactly the same ones.
+
+use import gfx::canvas::Canvas;
+use import gfx::color;
+use import gfx::color::Color;
+use import gfx::geom;
+use import gfx::geom::Rect;
+use crate::browser::theme;
+
+const CELL : f32 = 56.0;          // one possible star per CELL × CELL square
+const STAR_CHANCE : u64 = 55;     // percent of cells that have a star
+const HASH_MASK : u64 = 2147483647;
+
+// Fills `r` (the whole window) with the gradient and the stars.
+public fn draw(mut c : Canvas, r : Rect, radius : f32) -> unit {
+    c.gradient(r, radius, theme::frame_stops());
+    stars(c, r, radius, 1.0);
+}
+
+// The card LumiWeb's own screens and the empty tab are drawn on: the surface colour
+// with dimmer stars, so the theme carries on where no web page covers it.
+public fn card(mut c : Canvas, r : Rect, radius : f32) -> unit {
+    c.fill(r, radius, theme::surface());
+    stars(c, r, radius, 0.55);
+}
+
+// `dim` scales every star's brightness.
+fn stars(mut c : Canvas, r : Rect, radius : f32, dim : f32) -> unit {
+    let cols : i32 = (r.w / CELL) as i32 + 1;
+    let rows : i32 = (r.h / CELL) as i32 + 1;
+    for row in 0..rows {
+        for col in 0..cols {
+            let mut h : u64 = hash((col as u64) * 7919 + (row as u64) * 104729 + 17);
+            if h % 100 >= STAR_CHANCE {
+                continue;
+            }
+            h = hash(h);
+            let x : f32 = r.x + (col as f32 + unit(h)) * CELL;
+            h = hash(h);
+            let y : f32 = r.y + (row as f32 + unit(h)) * CELL;
+            // Keep clear of the rounded corners and the window's edge.
+            let margin : f32 = geom::max_f(radius, 4.0);
+            if x < r.x + margin or y < r.y + margin or x > r.right() - margin or y > r.bottom() - margin {
+                continue;
+            }
+            h = hash(h);
+            let size : f32 = 0.5 + unit(h) * 0.9;           // radius, logical px
+            h = hash(h);
+            let bright : f32 = (0.18 + unit(h) * 0.5) * dim;
+            h = hash(h);
+            c.circle(x, y, size, theme::star(h % 4, bright));
+            // A few bigger stars get a soft glow.
+            if size > 1.25 {
+                c.circle(x, y, size * 3.0, theme::star(h % 4, bright * 0.12));
+            }
+        }
+    }
+}
+
+// A cheap integer hash (31-bit LCG step, then a mix): deterministic across runs.
+fn hash(v : u64) -> u64 {
+    let a : u64 = ((v & HASH_MASK) * 1103515245 + 12345) & HASH_MASK;
+    ((a >> 7) ^ (a * 31)) & HASH_MASK
+}
+
+// The hash as a number in 0..1.
+fn unit(h : u64) -> f32 = (h % 10000) as f32 / 10000.0;

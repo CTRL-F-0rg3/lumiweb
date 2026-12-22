@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Processor for packages others install (package.sh): the x86-64 baseline every
+     64-bit PC has, instead of the build machine's own CPU (xore's default, which
+     would use e.g. AVX and crash on processors without it). -->
+<processor name="x86-64">
+  <cpu>x86-64</cpu>
+  <features>
+    <feature name="64bit"/>
+    <feature name="cmov"/>
+    <feature name="cx8"/>
+    <feature name="fxsr"/>
+    <feature name="mmx"/>
+    <feature name="sse"/>
+    <feature name="sse2"/>
+  </features>
+  <registers>
+  </registers>
+</processor>

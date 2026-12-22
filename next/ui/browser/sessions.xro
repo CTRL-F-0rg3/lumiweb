@@ -1,0 +1,318 @@
+// browser::sessions — the open tabs saved as versions (lumi://sesje).
+//
+// A snapshot is the whole tab tree: addresses, titles, parents, groups, folded
+// branches, the active tab and scroll positions (native/lumicore/src/sessions.rs).
+// LumiWeb takes one by itself every AUTOSAVE seconds and on quit; the database
+// skips it when the tabs did not change, and keeps the newest 30 automatic ones.
+// The user can take a named one ("Zapisz migawkę…"), which is kept until deleted.
+//
+// Restoring puts the tabs back asleep (browser/power.xro): only the active one
+// loads, the rest when they are opened. "Restore" replaces the open tabs,
+// "Add" puts the snapshot's tabs after them. At start-up the newest snapshot is
+// restored (setting "restore_session", on this screen).
+//
+// The screen also holds the settings about tabs in the background (sleeping,
+// low-power mode), which belong with sessions in the user's eyes: what happens
+// to tabs over time.
+
+use import gfx::geom;
+use import gfx::geom::Rect;
+use import gfx::window;
+use crate::browser::actions;
+use crate::browser::db;
+use crate::browser::db::Rows;
+use crate::browser::menu;
+use crate::browser::power;
+use crate::browser::prompt;
+use crate::browser::screens;
+use crate::browser::state::Browser;
+use crate::browser::strings;
+use crate::browser::tab;
+use crate::browser::tab::Tab;
+use crate::browser::theme;
+use crate::browser::tree::Group;
+use crate::browser::ui;
+
+// Seconds between automatic snapshots.
+const AUTOSAVE : f64 = 60.0;
+const ROW_H : f32 = 62.0;
+
+public struct Item {
+    public id : i64,
+    public title : str,              // the label, or "Automatyczna"
+    public when : str,
+    public detail : str,             // "5 kart · first titles…"
+    public auto : bool,
+}
+
+public struct Sessions {
+    public items : [Item],
+    public saved_at : f64,
+    // Whether to restore the newest snapshot at start-up.
+    public restore : bool,
+}
+
+public fn new() -> Sessions = Sessions { items: [], saved_at: 0.0, restore: true };
+
+public fn load(mut b : Browser) -> unit {
+    b.sessions.restore = db::setting("restore_session", 1) == 1;
+    b.sessions.saved_at = window::time();
+}
+
+// --- taking snapshots ------------------------------------------------------------------------
+
+// Saves the open tabs; returns the snapshot's id (0 = not stored: nothing changed).
+public fn snapshot(mut b : Browser, label : str, auto : bool) -> i64 {
+    db::session_begin(label, auto);
+    for i in 0..b.tabs.len() {
+        let t : Tab = b.tabs[i];
+        if t.url.len() == 0 {
+            continue;              // empty tabs are not worth restoring
+        }
+        db::session_tab(t.id as i64, t.parent as i64, t.group as i64, t.collapsed, i == b.active, t.scroll, t.url, t.title);
+    }
+    for g in 0..b.groups.len() {
+        let group : Group = b.groups[g];
+        db::session_group(group.id as i64, group.name, group.color as i64, group.collapsed);
+    }
+    b.sessions.saved_at = window::time();
+    db::session_end()
+}
+
+// Each loop turn: an automatic snapshot now and then.
+public fn tick(mut b : Browser) -> unit {
+    if window::time() - b.sessions.saved_at >= AUTOSAVE {
+        snapshot(b, "", true);
+        if b.tabs[b.active].page == tab::PAGE_SESSIONS {
+            refresh(b);
+        }
+    }
+}
+
+// The user's "save a snapshot" with a name.
+public fn save_named(mut b : Browser, label : str) -> unit {
+    let name : str = strings::trim(label);
+    let id : i64 = snapshot(b, if name.len() == 0 { "Migawka" } else { name }, false);
+    b.show_toast(if id > 0 { "Zapisano migawkę kart." } else { "Nie ma kart do zapisania." });
+    refresh(b);
+}
+
+// --- restoring --------------------------------------------------------------------------------
+
+// Puts snapshot `id` back: instead of the open tabs (`replace`), or after them.
+public fn restore(mut b : Browser, id : i64, replace : bool) -> unit {
+    let rows : Rows = db::session_tabs(id);
+    if rows.count == 0 {
+        rows.free();
+        b.show_toast("Ta migawka nie ma kart.");
+        return;
+    }
+    // Ids of the snapshot are shifted past the ones in use, so they never collide.
+    let offset : u64 = b.next_id;
+    let mut top : u64 = 0;
+    let mut tabs : [Tab] = [];
+    let mut active : usize = 0;
+    let now : f64 = window::time();
+    for r in 0..rows.count {
+        let old_id : u64 = rows.int(r, 0) as u64;
+        let mut t : Tab = tab::new(offset + old_id, 0, 0, 0);
+        t.parent = shifted(rows.int(r, 1), offset);
+        t.group = shifted(rows.int(r, 2), offset);
+        t.collapsed = rows.int(r, 3) != 0;
+        t.scroll = rows.int(r, 5);
+        t.url = rows.text(r, 6);
+        t.title = rows.text(r, 7);
+        t.last_active = now;
+        if screens::is_screen_url(t.url) {
+            t.page = screens::page_for_url(t.url);
+        } else {
+            t.asleep = true;
+        }
+        if rows.int(r, 4) != 0 {
+            active = r as usize;
+        }
+        if old_id > top {
+            top = old_id;
+        }
+        tabs.push(t);
+    }
+    rows.free();
+    let group_rows : Rows = db::session_groups(id);
+    let mut groups : [Group] = [];
+    for r in 0..group_rows.count {
+        let old_id : u64 = group_rows.int(r, 0) as u64;
+        groups.push(Group {
+            id: offset + old_id,
+            name: group_rows.text(r, 1),
+            color: group_rows.int(r, 2) as u32,
+            collapsed: group_rows.int(r, 3) != 0,
+        });
+        if old_id > top {
+            top = old_id;
+        }
+    }
+    group_rows.free();
+    b.next_id = offset + top;
+    if replace {
+        b.replace_tabs(tabs, groups, active);
+    } else {
+        let first : usize = b.tabs.len();
+        for t in tabs {
+            b.tabs.push(t);
+        }
+        for g in groups {
+            b.groups.push(g);
+        }
+        b.activate(first + active);
+    }
+}
+
+fn shifted(id : i64, offset : u64) -> u64 = if id <= 0 { 0 } else { offset + id as u64 };
+
+// At start-up: the newest snapshot, if the setting asks for it. False = nothing
+// was restored (the caller opens a tab).
+public fn restore_at_start(mut b : Browser) -> bool {
+    if not b.sessions.restore {
+        return false;
+    }
+    let latest : i64 = db::session_latest();
+    if latest == 0 {
+        return false;
+    }
+    restore(b, latest, true);
+    b.tabs.len() > 0
+}
+
+// --- commands -----------------------------------------------------------------------------------
+
+public fn ask_save(mut b : Browser) -> unit {
+    prompt::open(b, "Zapisz migawkę kart", "Nazwa, np. „Projekt przed zmianami”", "", actions::SAVE_SESSION, 0);
+}
+
+public fn ask_rename(mut b : Browser, id : i64) -> unit {
+    let name : str = label_of(b, id);
+    prompt::open(b, "Nazwij migawkę", "Nazwa", name, actions::SESSION_RENAME, id);
+}
+
+public fn rename(mut b : Browser, id : i64, label : str) -> unit {
+    let name : str = strings::trim(label);
+    db::session_rename(id, if name.len() == 0 { "Migawka" } else { name });
+    refresh(b);
+}
+
+public fn delete(mut b : Browser, id : i64) -> unit {
+    db::session_delete(id);
+    refresh(b);
+}
+
+public fn set_restore(mut b : Browser, on : bool) -> unit {
+    b.sessions.restore = on;
+    db::set_setting("restore_session", if on { 1 } else { 0 });
+}
+
+fn label_of(b : Browser, id : i64) -> str {
+    for k in 0..b.sessions.items.len() {
+        if b.sessions.items[k].id == id and not b.sessions.items[k].auto {
+            return b.sessions.items[k].title;
+        }
+    }
+    ""
+}
+
+// --- the screen -------------------------------------------------------------------------------
+
+public fn refresh(mut b : Browser) -> unit {
+    let rows : Rows = db::sessions_list();
+    let mut items : [Item] = [];
+    for r in 0..rows.count {
+        let label : str = rows.text(r, 2);
+        let auto : bool = rows.int(r, 3) != 0;
+        let n : i64 = rows.int(r, 4);
+        let preview : str = rows.text(r, 5);
+        items.push(Item {
+            id: rows.int(r, 0),
+            title: if label.len() > 0 { label } elif auto { "Automatyczna" } else { "Migawka" },
+            when: db::format_time(rows.int(r, 1)),
+            detail: f"{n} {strings::plural(n, "karta", "karty", "kart")} · {preview}",
+            auto,
+        });
+    }
+    rows.free();
+    b.sessions.items = items;
+    b.dirty = true;
+}
+
+public fn draw(mut b : Browser, column : Rect, top : f32) -> f32 {
+    let x : f32 = column.x;
+    let w : f32 = column.w;
+    let mut y : f32 = top + 22.0;
+    ui::heading(b, x, y, "Sesje i karty");
+    y += 26.0;
+
+    // Settings: start-up, sleeping tabs, low-power mode.
+    let seg_x : f32 = x + 210.0;
+    let seg_w : f32 = geom::min_f(400.0, w - 210.0);
+    setting_label(b, x, y, "Przy uruchomieniu");
+    let start : [str] = ["Przywróć karty", "Pusta karta"];
+    ui::segments(b, geom::rect(seg_x, y, seg_w * 0.6, 28.0), start, if b.sessions.restore { 0 } else { 1 },
+        actions::RESTORE_PREF, 0);
+    y += 38.0;
+    setting_label(b, x, y, "Usypiaj karty w tle po");
+    let sleep_index : usize = b.power.sleep_index as usize;
+    ui::segments(b, geom::rect(seg_x, y, seg_w, 28.0), power::sleep_labels(), sleep_index, actions::SLEEP_AFTER, 0);
+    y += 38.0;
+    setting_label(b, x, y, "Tryb oszczędny");
+    let low : [str] = ["Wyłączony", "Włączony"];
+    ui::segments(b, geom::rect(seg_x, y, seg_w * 0.6, 28.0), low, if b.power.low { 1 } else { 0 }, actions::LOW_POWER_SET, 0);
+    y += 34.0;
+    b.canvas.text(theme::FONT_UI, "Uśpiona karta zwalnia pamięć i procesor; zostaje adres, tytuł i miejsce na stronie. Tryb oszczędny usypia po 5 min i ogranicza odświeżanie okna.",
+        x, y + 12.0, theme::SMALL_FONT_SIZE, theme::text_dim());
+    y += 40.0;
+
+    // Snapshots.
+    ui::heading(b, x, y + 10.0, "Wersje");
+    let save_label : str = "Zapisz migawkę teraz…";
+    let bw : f32 = ui::button_width(b, save_label);
+    ui::button(b, geom::rect(x + w - bw, y - 10.0, bw, 30.0), save_label, actions::SAVE_SESSION, 0, true);
+    y += 30.0;
+    let count : usize = b.sessions.items.len();
+    if count == 0 {
+        b.canvas.text(theme::FONT_UI, "Nie ma jeszcze zapisanych wersji. LumiWeb zapisuje karty co minutę i przy zamykaniu.",
+            x, y + 16.0, theme::FONT_SIZE, theme::text_dim());
+        return y + 36.0;
+    }
+    let visible : Rect = b.content_rect();
+    for k in 0..count {
+        let item : Item = b.sessions.items[k];
+        if y + ROW_H >= visible.y and y <= visible.bottom() {
+            draw_row(b, item, geom::rect(x - 10.0, y, w + 20.0, ROW_H - 6.0));
+        }
+        y += ROW_H;
+    }
+    y
+}
+
+fn setting_label(mut b : Browser, x : f32, y : f32, text : str) -> unit {
+    ui::label(b, geom::rect(x, y, 200.0, 28.0), text, theme::FONT_SIZE, theme::text());
+}
+
+fn draw_row(mut b : Browser, item : Item, r : Rect) -> unit {
+    ui::row(b, r, actions::SWALLOW, item.id, menu::MENU_SESSION);
+    let x : f32 = r.x + 12.0;
+    let restore_w : f32 = ui::button_width(b, "Przywróć");
+    let add_w : f32 = ui::button_width(b, "Dodaj karty");
+    let buttons_w : f32 = restore_w + add_w + 28.0 + 24.0;
+    let text_w : f32 = r.w - 24.0 - buttons_w;
+    let title_w : f32 = geom::min_f(ui::text_width(b, item.title, theme::FONT_SIZE), text_w - 130.0);
+    ui::label(b, geom::rect(x, r.y + 6.0, title_w, 22.0), item.title, theme::FONT_SIZE, if item.auto { theme::text_dim() } else { theme::text() });
+    ui::label(b, geom::rect(x + title_w + 10.0, r.y + 6.0, 130.0, 22.0), item.when, theme::SMALL_FONT_SIZE, theme::text_dim());
+    ui::label(b, geom::rect(x, r.y + 28.0, text_w, 20.0), item.detail, theme::SMALL_FONT_SIZE, theme::text_dim());
+
+    let by : f32 = r.y + (r.h - 28.0) / 2.0;
+    let mut bx : f32 = r.right() - 12.0 - 28.0;
+    ui::close_button(b, geom::rect(bx, by, 28.0, 28.0), actions::SESSION_DELETE, item.id);
+    bx -= 8.0 + add_w;
+    ui::button(b, geom::rect(bx, by, add_w, 28.0), "Dodaj karty", actions::SESSION_ADD, item.id, false);
+    bx -= 8.0 + restore_w;
+    ui::button(b, geom::rect(bx, by, restore_w, 28.0), "Przywróć", actions::SESSION_RESTORE, item.id, false);
+}

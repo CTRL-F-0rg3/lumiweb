@@ -1,0 +1,308 @@
+// browser::history — what was visited, and the screen to search it (lumi://historia).
+//
+// Every finished page load is recorded (db::history_add) together with the page's
+// visible text, fetched with a script (`TEXT_SCRIPT`), so the history can be
+// searched by content, not only by title and address.
+//
+// The screen searches as you type: words match title, address and text (also
+// without Polish letters); "site:example.com" or a domain chip limits it to one
+// site; the time chips to the last day, week or month.
+
+use import gfx::color;
+use import gfx::geom;
+use import gfx::geom::Rect;
+use crate::browser::actions;
+use crate::browser::db;
+use crate::browser::db::Rows;
+use crate::browser::menu;
+use crate::browser::state::Browser;
+use crate::browser::strings;
+use crate::browser::tab::Tab;
+use crate::browser::text_field::TextField;
+use crate::browser::theme;
+use crate::browser::ui;
+use crate::browser::web;
+use crate::browser::web::WebEvent;
+
+public const RANGE_ALL : i32 = 0;
+public const RANGE_DAY : i32 = 1;
+public const RANGE_WEEK : i32 = 2;
+public const RANGE_MONTH : i32 = 3;
+
+// Results shown at most (the database finds the best ones first).
+const LIMIT : u32 = 300;
+const TEXT_SCRIPT : str = "(document.body ? document.body.innerText : '').replace(/\\s+/g, ' ').slice(0, 50000)";
+
+public struct Item {
+    public id : i64,
+    public url : str,
+    public title : str,
+    public domain : str,
+    public when : str,               // already formatted: results are drawn every frame
+    public visits : i64,
+    public snippet : str,            // page text around the match, matches in [brackets]
+}
+
+public struct DomainItem {
+    public domain : str,
+    public pages : i64,
+}
+
+public struct HistoryScreen {
+    public items : [Item],
+    public domains : [DomainItem],
+    public range : i32,
+    public domain : str,             // "" = all sites
+}
+
+public fn new() -> HistoryScreen = HistoryScreen { items: [], domains: [], range: RANGE_ALL, domain: "" };
+
+// --- recording ---------------------------------------------------------------------------
+
+fn recordable(url : str) -> bool = strings::starts_with(url, "https://") or strings::starts_with(url, "http://");
+
+// Tab `i` finished loading.
+public fn record(mut b : Browser, i : usize) -> unit {
+    let t : Tab = b.tabs[i];
+    if not t.is_web() or not recordable(t.url) or t.url == t.recorded_url {
+        return;
+    }
+    db::history_add(t.url, t.title);
+    b.tabs[i].recorded_url = t.url;
+    b.tabs[i].text_probe = web::eval(t.view, TEXT_SCRIPT);
+}
+
+// Tab `i` got a (new) title: keep the record up to date.
+public fn title_changed(mut b : Browser, i : usize) -> unit {
+    let t : Tab = b.tabs[i];
+    if t.recorded_url == t.url and recordable(t.url) {
+        db::history_add(t.url, t.title);
+    }
+}
+
+// A SCRIPT_RESULT: true if it was the page text asked for by `record`.
+public fn on_result(mut b : Browser, i : usize, e : WebEvent) -> bool {
+    if b.tabs[i].text_probe == 0 or e.value as u32 != b.tabs[i].text_probe {
+        return false;
+    }
+    b.tabs[i].text_probe = 0;
+    let url : str = b.tabs[i].recorded_url;
+    if e.text.len() > 0 {
+        db::history_set_text(url, e.text);
+    }
+    true
+}
+
+// --- the screen ----------------------------------------------------------------------------
+
+public fn refresh(mut b : Browser) -> unit {
+    // "site:x" in the search box picks the domain, the rest are words.
+    let typed : str = b.query.text;
+    let mut words : str = "";
+    let mut domain : str = b.history.domain;
+    let parts : [str] = strings::split(typed, ' ' as u8);
+    for k in 0..parts.len() {
+        let p : str = parts[k];
+        if strings::starts_with(p, "site:") {
+            domain = p[5..p.len()];
+        } elif p.len() > 0 {
+            words = if words.len() > 0 { f"{words} {p}" } else { p };
+        }
+    }
+    let now : i64 = db::now();
+    let range : i32 = b.history.range;
+    let since : i64 = if range == RANGE_DAY { now - 86400 } elif range == RANGE_WEEK { now - 7 * 86400 }
+        elif range == RANGE_MONTH { now - 30 * 86400 } else { 0 };
+
+    let rows : Rows = db::history_search(words, domain, since, 0, LIMIT);
+    let mut items : [Item] = [];
+    for r in 0..rows.count {
+        let visits : i64 = rows.int(r, 5);
+        items.push(Item {
+            id: rows.int(r, 0),
+            url: rows.text(r, 1),
+            title: rows.text(r, 2),
+            domain: rows.text(r, 3),
+            when: f"{db::format_time(rows.int(r, 4))}  ·  {visits} {strings::plural(visits, "wizyta", "wizyty", "wizyt")}",
+            visits,
+            snippet: rows.text(r, 6),
+        });
+    }
+    rows.free();
+    b.history.items = items;
+
+    let d : Rows = db::history_domains(10);
+    let mut domains : [DomainItem] = [];
+    for r in 0..d.count {
+        domains.push(DomainItem { domain: d.text(r, 0), pages: d.int(r, 1) });
+    }
+    d.free();
+    b.history.domains = domains;
+    b.dirty = true;
+}
+
+public fn set_range(mut b : Browser, range : i32) -> unit {
+    b.history.range = range;
+    b.screen_scroll = 0.0;
+    refresh(b);
+}
+
+// Domain chip `row` (-1 = all sites).
+public fn set_domain(mut b : Browser, row : i64) -> unit {
+    if row < 0 or row as usize >= b.history.domains.len() {
+        b.history.domain = "";
+    } else {
+        let d : str = b.history.domains[row as usize].domain;
+        b.history.domain = if b.history.domain == d { "" } else { d };
+    }
+    b.screen_scroll = 0.0;
+    refresh(b);
+}
+
+public fn forget_domain(mut b : Browser) -> unit {
+    let d : str = b.history.domain;
+    if d.len() == 0 {
+        return;
+    }
+    db::history_delete_domain(d);
+    b.history.domain = "";
+    b.show_toast(f"Usunięto z historii: {d}");
+    refresh(b);
+}
+
+public fn open_row(mut b : Browser, row : i64, new_tab : bool) -> unit {
+    if row < 0 or row as usize >= b.history.items.len() {
+        return;
+    }
+    let url : str = b.history.items[row as usize].url;
+    if new_tab {
+        b.open_tab(url);
+    } else {
+        b.load(url);
+    }
+}
+
+public fn delete_row(mut b : Browser, row : i64) -> unit {
+    if row < 0 or row as usize >= b.history.items.len() {
+        return;
+    }
+    db::history_delete(b.history.items[row as usize].id);
+    refresh(b);
+}
+
+const ROW_H : f32 = 50.0;
+const SNIPPET_H : f32 = 18.0;
+
+// Draws the screen in `column` from `top`; returns where it ends.
+public fn draw(mut b : Browser, column : Rect, top : f32) -> f32 {
+    let x : f32 = column.x;
+    let w : f32 = column.w;
+    let mut y : f32 = top + 22.0;
+    ui::heading(b, x, y, "Historia");
+    y += 18.0;
+
+    let field : TextField = b.query;
+    ui::text_input(b, geom::rect(x, y, w, 34.0), field, "Szukaj w tytułach, adresach i treści stron…  (site:domena)",
+        actions::FOCUS_QUERY, 0);
+    y += 46.0;
+
+    // Time range.
+    let ranges : [str] = ["Cała historia", "Ostatnie 24 h", "7 dni", "30 dni"];
+    let mut cx : f32 = x;
+    let range : i32 = b.history.range;
+    for k in 0..ranges.len() {
+        let label : str = ranges[k];
+        let cw : f32 = ui::chip_width(b, label);
+        ui::chip(b, geom::rect(cx, y, cw, 26.0), label, range == k as i32, actions::HISTORY_RANGE, k as i64);
+        cx += cw + 6.0;
+    }
+    y += 34.0;
+
+    // Most visited sites as filters.
+    cx = x;
+    let all_w : f32 = ui::chip_width(b, "Wszystkie strony");
+    let selected_domain : str = b.history.domain;
+    ui::chip(b, geom::rect(cx, y, all_w, 26.0), "Wszystkie strony", selected_domain.len() == 0, actions::HISTORY_DOMAIN, -1);
+    cx += all_w + 6.0;
+    for k in 0..b.history.domains.len() {
+        let d : DomainItem = b.history.domains[k];
+        let cw : f32 = ui::chip_width(b, d.domain);
+        if cx + cw > x + w {
+            break;
+        }
+        ui::chip(b, geom::rect(cx, y, cw, 26.0), d.domain, d.domain == selected_domain, actions::HISTORY_DOMAIN, k as i64);
+        cx += cw + 6.0;
+    }
+    y += 36.0;
+    if selected_domain.len() > 0 {
+        let label : str = "Usuń całą historię tej strony";
+        let bw : f32 = ui::button_width(b, label);
+        ui::button(b, geom::rect(x, y, bw, 28.0), label, actions::HISTORY_FORGET_DOMAIN, 0, false);
+        y += 40.0;
+    }
+
+    let count : usize = b.history.items.len();
+    if count == 0 {
+        b.canvas.text(theme::FONT_UI, "Nic nie znaleziono.", x, y + 20.0, theme::FONT_SIZE, theme::text_dim());
+        return y + 40.0;
+    }
+    let visible : Rect = b.content_rect();
+    for k in 0..count {
+        let item : Item = b.history.items[k];
+        let h : f32 = if item.snippet.len() > 0 { ROW_H + SNIPPET_H } else { ROW_H };
+        if y + h >= visible.y and y <= visible.bottom() {
+            draw_row(b, k, item, geom::rect(x - 10.0, y, w + 20.0, h - 4.0));
+        }
+        y += h;
+    }
+    y
+}
+
+fn draw_row(mut b : Browser, k : usize, item : Item, r : Rect) -> unit {
+    let arg : i64 = k as i64;
+    ui::row(b, r, actions::HISTORY_OPEN, arg, menu::MENU_HISTORY_ROW);
+    let x : f32 = r.x + 10.0;
+    let text_w : f32 = r.w - 56.0;
+    let title : str = if item.title.len() > 0 { item.title } else { item.url };
+    ui::label(b, geom::rect(x, r.y + 4.0, text_w, 20.0), title, theme::FONT_SIZE, theme::text());
+    let meta : str = item.when;
+    let domain_w : f32 = geom::min_f(ui::text_width(b, item.domain, theme::SMALL_FONT_SIZE), text_w * 0.5);
+    ui::label(b, geom::rect(x, r.y + 24.0, domain_w, 18.0), item.domain, theme::SMALL_FONT_SIZE, theme::accent());
+    ui::label(b, geom::rect(x + domain_w + 10.0, r.y + 24.0, text_w - domain_w - 10.0, 18.0), meta, theme::SMALL_FONT_SIZE, theme::text_dim());
+    if item.snippet.len() > 0 {
+        marked(b, geom::rect(x, r.y + 42.0, text_w, SNIPPET_H), item.snippet);
+    }
+    if ui::is_hot(b, actions::HISTORY_OPEN, arg) or ui::is_hot(b, actions::HISTORY_DELETE, arg) {
+        ui::close_button(b, geom::rect(r.right() - 34.0, r.y + 12.0, 22.0, 22.0), actions::HISTORY_DELETE, arg);
+    }
+}
+
+// One line of text where [bracketed] parts are highlighted, cut at `r`'s width.
+fn marked(mut b : Browser, r : Rect, text : str) -> unit {
+    let size : f32 = theme::SMALL_FONT_SIZE;
+    let base : f32 = b.canvas.baseline(theme::FONT_UI, r.center_y(), size);
+    b.canvas.push_clip(r);
+    let mut x : f32 = r.x;
+    let mut start : usize = 0;
+    let mut inside : bool = false;
+    let n : usize = text.len();
+    let mut i : usize = 0;
+    while i <= n and x < r.right() {
+        let at_end : bool = i == n;
+        let c : u8 = if at_end { 0 } else { text[i] };
+        if at_end or (c == '[' as u8 and not inside) or (c == ']' as u8 and inside) {
+            let piece : str = text[start..i];
+            if piece.len() > 0 {
+                let pw : f32 = b.canvas.measure(theme::FONT_UI, piece, size);
+                if inside {
+                    b.canvas.fill(geom::rect(x - 1.0, r.y + 1.0, pw + 2.0, r.h - 2.0), 3.0, theme::highlight());
+                }
+                x = b.canvas.text(theme::FONT_UI, piece, x, base, size, if inside { theme::text() } else { color::faded(theme::text_dim(), 0.9) });
+            }
+            inside = not at_end and c == '[' as u8;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    b.canvas.pop_clip();
+}

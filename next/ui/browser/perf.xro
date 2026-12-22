@@ -1,0 +1,61 @@
+// browser::perf — LUMIWEB_PERF=1 prints, once a second, where the main loop's time
+// went: how many window frames were drawn and how long drawing took, how many page
+// frames the engine produced and how long fetching them took (paint, read back,
+// upload), and the slowest loop turn (what input lag is made of).
+
+use import std::env;
+use import gfx::window;
+
+public struct Perf {
+    public on : bool,
+    since : f64,
+    frames : i64,
+    draw_time : f64,
+    pages : i64,
+    page_time : f64,
+    worst_turn : f64,
+}
+
+public fn new() -> Perf {
+    let flag : str = env::var("LUMIWEB_PERF") ?? "";
+    Perf { on: flag.len() > 0, since: window::time(), frames: 0, draw_time: 0.0, pages: 0, page_time: 0.0, worst_turn: 0.0 }
+}
+
+impl Perf {
+    public fn drew(mut self, seconds : f64) -> unit {
+        self.frames += 1;
+        self.draw_time += seconds;
+    }
+
+    public fn fetched_page(mut self, seconds : f64) -> unit {
+        self.pages += 1;
+        self.page_time += seconds;
+    }
+
+    public fn turn(mut self, seconds : f64) -> unit {
+        if seconds > self.worst_turn {
+            self.worst_turn = seconds;
+        }
+        let now : f64 = window::time();
+        if now - self.since < 1.0 {
+            return;
+        }
+        if self.on and (self.frames > 0 or self.pages > 0) {
+            let draw_ms : f64 = if self.frames > 0 { self.draw_time * 1000.0 / self.frames as f64 } else { 0.0 };
+            let page_ms : f64 = if self.pages > 0 { self.page_time * 1000.0 / self.pages as f64 } else { 0.0 };
+            print(f"perf: {self.frames} klatek okna (rysowanie {ms(draw_ms)} ms), {self.pages} klatek strony (pobranie {ms(page_ms)} ms), najdłuższy obrót pętli {ms(self.worst_turn * 1000.0)} ms");
+        }
+        self.since = now;
+        self.frames = 0;
+        self.draw_time = 0.0;
+        self.pages = 0;
+        self.page_time = 0.0;
+        self.worst_turn = 0.0;
+    }
+}
+
+// One decimal place.
+fn ms(value : f64) -> str {
+    let tenths : i64 = (value * 10.0 + 0.5) as i64;
+    f"{tenths / 10}.{tenths % 10}"
+}

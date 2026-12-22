@@ -19,9 +19,11 @@ public struct TextField {
     // Start of the selection; equal to `cursor` when nothing is selected.
     public anchor : usize,
     public focused : bool,
+    // A password: drawn as dots (ui::text_input), never shown as text.
+    public secret : bool,
 }
 
-public fn new() -> TextField = TextField { text: "", cursor: 0, anchor: 0, focused: false };
+public fn new() -> TextField = TextField { text: "", cursor: 0, anchor: 0, focused: false, secret: false };
 
 impl TextField {
     public fn set_text(mut self, text : str) -> unit {
@@ -113,6 +115,17 @@ impl TextField {
             self.anchor = position;
         }
     }
+}
+
+// How many characters `text` has before byte offset `end` (for drawing secret fields).
+public fn chars_before(text : str, end : usize) -> usize {
+    let mut n : usize = 0;
+    for i in 0..end {
+        if not is_continuation(text, i) {
+            n += 1;
+        }
+    }
+    n
 }
 
 // UTF-8 continuation bytes look like 0b10xxxxxx.

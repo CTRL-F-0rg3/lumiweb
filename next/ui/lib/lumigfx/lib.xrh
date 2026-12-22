@@ -39,6 +39,7 @@ public extern fn lg_window_close(window : u32) -> unit;
 public extern fn lg_window_width(window : u32) -> u32;
 public extern fn lg_window_height(window : u32) -> u32;
 public extern fn lg_window_scale(window : u32) -> f32;
+public extern fn lg_window_refresh_hz(window : u32) -> f32;   // monitor refresh rate (0 = no window)
 public extern fn lg_window_is_maximized(window : u32) -> u32;
 public extern fn lg_window_request_redraw(window : u32) -> unit;
 public extern fn lg_window_drag(window : u32) -> unit;

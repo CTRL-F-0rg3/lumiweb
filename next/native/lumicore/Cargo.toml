@@ -1,0 +1,23 @@
+[package]
+name = "lumicore"
+version = "0.1.0"
+edition = "2021"
+description = "LumiWeb's data: history with full-text search, per-site settings, notes, downloads; flat C ABI for xore"
+license = "MIT"
+
+[lib]
+name = "lumicore"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# SQLite built in (with FTS5 for searching history by page content).
+rusqlite = { version = "0.32", features = ["bundled"] }
+# Downloads: HTTP(S) with resume (Range) and a checksum of the result.
+ureq = { version = "2", default-features = false, features = ["tls"] }
+sha2 = "0.10"
+# Saved logins: AES-256-GCM, the store key wrapped with an Argon2id key; secrets
+# wiped from memory when dropped.
+aes-gcm = "0.10"
+argon2 = "0.5"
+getrandom = "0.2"
+zeroize = "1"

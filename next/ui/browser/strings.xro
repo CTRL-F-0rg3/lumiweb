@@ -1,0 +1,254 @@
+// browser::strings — text helpers the standard library does not have yet.
+//
+// Positions are byte offsets. Functions that build text (f"…") allocate, and
+// runtime strings are not freed before exit (xore 0.1), so callers keep the
+// results instead of rebuilding them every frame.
+
+// Index of the first `needle` at or after `from`, or none.
+public fn find(text : str, needle : str, from : usize) -> usize? {
+    if needle.len() == 0 {
+        return some(from);
+    }
+    if text.len() < needle.len() {
+        return none;
+    }
+    let last : usize = text.len() - needle.len();
+    let mut i : usize = from;
+    while i <= last {
+        if text[i] == needle[0] and text[i..i + needle.len()] == needle {
+            return some(i);
+        }
+        i += 1;
+    }
+    none
+}
+
+public fn contains(text : str, needle : str) -> bool {
+    match find(text, needle, 0) {
+        some(_) => true,
+        none => false,
+    }
+}
+
+public fn starts_with(text : str, prefix : str) -> bool =
+    text.len() >= prefix.len() and text[0..prefix.len()] == prefix;
+
+public fn ends_with(text : str, suffix : str) -> bool =
+    text.len() >= suffix.len() and text[text.len() - suffix.len()..text.len()] == suffix;
+
+// The part before the first `separator` (all of it if there is none).
+public fn before(text : str, separator : str) -> str {
+    match find(text, separator, 0) {
+        some(i) => text[0..i],
+        none => text,
+    }
+}
+
+// The part after the first `separator` ("" if there is none).
+public fn after(text : str, separator : str) -> str {
+    match find(text, separator, 0) {
+        some(i) => text[i + separator.len()..text.len()],
+        none => "",
+    }
+}
+
+fn is_space(c : u8) -> bool = c == ' ' as u8 or c == '\t' as u8 or c == '\n' as u8 or c == '\r' as u8;
+
+public fn trim(text : str) -> str {
+    let mut start : usize = 0;
+    let mut end : usize = text.len();
+    while start < end and is_space(text[start]) {
+        start += 1;
+    }
+    while end > start and is_space(text[end - 1]) {
+        end -= 1;
+    }
+    text[start..end]
+}
+
+// The lines of a text (without their "\n" / "\r\n").
+public fn lines(text : str) -> [str] {
+    let mut out : [str] = [];
+    let mut start : usize = 0;
+    for i in 0..text.len() {
+        if text[i] == '\n' as u8 {
+            let mut end : usize = i;
+            if end > start and text[end - 1] == '\r' as u8 {
+                end -= 1;
+            }
+            out.push(text[start..end]);
+            start = i + 1;
+        }
+    }
+    if start < text.len() {
+        out.push(text[start..text.len()]);
+    }
+    out
+}
+
+// Pieces of `text` between `separator`s (empty pieces kept).
+public fn split(text : str, separator : u8) -> [str] {
+    let mut out : [str] = [];
+    let mut start : usize = 0;
+    for i in 0..text.len() {
+        if text[i] == separator {
+            out.push(text[start..i]);
+            start = i + 1;
+        }
+    }
+    out.push(text[start..text.len()]);
+    out
+}
+
+// ASCII letters in lower case (other bytes unchanged).
+public fn lower(text : str) -> str {
+    let mut changed : bool = false;
+    for i in 0..text.len() {
+        if text[i] >= 'A' as u8 and text[i] <= 'Z' as u8 {
+            changed = true;
+        }
+    }
+    if not changed {
+        return text;
+    }
+    let mut out : str = "";
+    let mut start : usize = 0;
+    for i in 0..text.len() {
+        let c : u8 = text[i];
+        if c >= 'A' as u8 and c <= 'Z' as u8 {
+            out = f"{out}{text[start..i]}{(c + 32) as char}";
+            start = i + 1;
+        }
+    }
+    f"{out}{text[start..text.len()]}"
+}
+
+// Every `from` replaced with `to`.
+public fn replace(text : str, from : str, to : str) -> str {
+    if from.len() == 0 or not contains(text, from) {
+        return text;
+    }
+    let mut out : str = "";
+    let mut start : usize = 0;
+    while true {
+        match find(text, from, start) {
+            some(i) => {
+                out = f"{out}{text[start..i]}{to}";
+                start = i + from.len();
+            }
+            none => break,
+        }
+    }
+    f"{out}{text[start..text.len()]}"
+}
+
+// A whole decimal number ("-12" -> -12); none if it is not one.
+public fn parse_int(text : str) -> i64? {
+    let t : str = trim(text);
+    if t.len() == 0 {
+        return none;
+    }
+    let mut i : usize = 0;
+    let mut negative : bool = false;
+    if t[0] == '-' as u8 {
+        negative = true;
+        i = 1;
+    }
+    if i >= t.len() {
+        return none;
+    }
+    let mut value : i64 = 0;
+    while i < t.len() {
+        let c : u8 = t[i];
+        if c < '0' as u8 or c > '9' as u8 {
+            return none;
+        }
+        value = value * 10 + (c - '0' as u8) as i64;
+        i += 1;
+    }
+    some(if negative { 0 - value } else { value })
+}
+
+// 1536 -> "1,5 KB", Polish style (decimal comma).
+public fn size(bytes : i64) -> str {
+    if bytes < 0 {
+        return "?";
+    }
+    if bytes < 1024 {
+        return f"{bytes} B";
+    }
+    let units : [str; 4] = ["KB", "MB", "GB", "TB"];
+    let mut unit : usize = 0;
+    let mut scaled : i64 = bytes * 10 / 1024;          // tenths
+    while scaled >= 10240 and unit < 3 {
+        scaled = scaled / 1024;
+        unit += 1;
+    }
+    if scaled >= 1000 {
+        return f"{scaled / 10} {units[unit]}";
+    }
+    f"{scaled / 10},{scaled % 10} {units[unit]}"
+}
+
+// Seconds as "1 h 05 min", "3 min 20 s", "12 s".
+public fn duration(seconds : i64) -> str {
+    if seconds < 60 {
+        return f"{seconds} s";
+    }
+    if seconds < 3600 {
+        return f"{seconds / 60} min {two(seconds % 60)} s";
+    }
+    f"{seconds / 3600} h {two(seconds % 3600 / 60)} min"
+}
+
+fn two(n : i64) -> str = if n < 10 { f"0{n}" } else { f"{n}" };
+
+// Polish plural forms: 1 karta, 2 karty, 5 kart.
+public fn plural(n : i64, one : str, few : str, many : str) -> str {
+    if n == 1 {
+        return one;
+    }
+    let tens : i64 = n % 100;
+    let units : i64 = n % 10;
+    if units >= 2 and units <= 4 and (tens < 12 or tens > 14) {
+        return few;
+    }
+    many
+}
+
+// A file name made of `title`: no slashes or control characters, at most ~80 bytes.
+public fn file_name(title : str) -> str {
+    let mut out : str = "";
+    let mut start : usize = 0;
+    let mut end : usize = title.len();
+    if end > 80 {
+        end = 80;
+        while end > 0 and (title[end] & 0xc0) == 0x80 {
+            end -= 1;
+        }
+    }
+    for i in 0..end {
+        let c : u8 = title[i];
+        if c == '/' as u8 or c == '\\' as u8 or c < 32 or c == ':' as u8 or c == '"' as u8 {
+            out = f"{out}{title[start..i]}_";
+            start = i + 1;
+        }
+    }
+    let name : str = trim(f"{out}{title[start..end]}");
+    if name.len() == 0 { "strona" } else { name }
+}
+
+// Text for embedding in a JavaScript string literal ('…').
+public fn js_string(text : str) -> str {
+    let a : str = replace(text, "\\", "\\\\");
+    let b : str = replace(a, "'", "\\'");
+    let c : str = replace(b, "\n", "\\n");
+    replace(c, "\r", "")
+}
+
+// Text for HTML element content.
+public fn html_escape(text : str) -> str {
+    let a : str = replace(text, "&", "&amp;");
+    let b : str = replace(a, "<", "&lt;");
+    replace(b, ">", "&gt;")
+}

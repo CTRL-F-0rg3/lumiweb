@@ -1,0 +1,256 @@
+// browser::downloads — the download manager's screen (lumi://pobrane) and tile.
+//
+// Downloads themselves run in native/lumicore (threads, resuming with HTTP Range,
+// a shared speed limit, SHA-256 of every finished file). Here: starting them
+// (a link to a file, DOWNLOAD_REQUESTED from the engine, "Pobierz link" in the
+// page menu), and showing their state, which `tick` re-reads whenever lumicore
+// reports a change.
+
+use import gfx::color;
+use import gfx::color::Color;
+use import gfx::geom;
+use import gfx::geom::Rect;
+use crate::browser::actions;
+use crate::browser::db;
+use crate::browser::db::Rows;
+use crate::browser::icons;
+use crate::browser::menu;
+use crate::browser::state::Browser;
+use crate::browser::strings;
+use crate::browser::theme;
+use crate::browser::ui;
+
+public struct Item {
+    public id : i64,
+    public url : str,
+    public path : str,
+    public name : str,
+    public size : i64,               // -1 = not known
+    public received : i64,
+    public state : i64,              // db::DL_*
+    public sha256 : str,
+    public status : str,             // formatted for the screen
+    public progress : f32,           // 0..1, -1 = unknown
+}
+
+public struct Downloads {
+    public items : [Item],
+    public seen : u32,               // lumicore's change counter at the last refresh
+    public visible : bool,           // show the sidebar tile
+    public active : u32,
+    public progress : f32,           // of all running downloads together
+    public summary : str,            // the tile's label
+    public limit : i64,              // index into the speed limits (limit_value)
+    public folder : str,             // "Pliki trafiają do: …", made once
+}
+
+public fn new() -> Downloads = Downloads { items: [], seen: 0, visible: false, active: 0, progress: 0.0, summary: "Pobrane", limit: 0, folder: "" };
+
+// Speed limits to choose from (bytes per second, 0 = none).
+fn limit_value(index : i64) -> u64 {
+    if index == 1 { return 5 * 1024 * 1024; }
+    if index == 2 { return 1024 * 1024; }
+    if index == 3 { return 250 * 1024; }
+    0
+}
+
+// Each loop turn: re-read the list when lumicore says something changed.
+public fn tick(mut b : Browser) -> unit {
+    let changes : u32 = db::downloads_changes();
+    if changes != b.downloads.seen {
+        b.downloads.seen = changes;
+        refresh(b);
+    }
+}
+
+public fn refresh(mut b : Browser) -> unit {
+    if b.downloads.folder.len() == 0 {
+        b.downloads.folder = f"Pliki trafiają do: {db::downloads_dir()}";
+    }
+    let rows : Rows = db::downloads_list();
+    let mut items : [Item] = [];
+    let mut active : u32 = 0;
+    let mut total : i64 = 0;
+    let mut done : i64 = 0;
+    for r in 0..rows.count {
+        let size : i64 = rows.int(r, 4);
+        let received : i64 = rows.int(r, 5);
+        let state : i64 = rows.int(r, 6);
+        let speed : i64 = rows.int(r, 7);
+        let error : str = rows.text(r, 9);
+        if state == db::DL_RUNNING or state == db::DL_QUEUED {
+            active += 1;
+            if size > 0 {
+                total += size;
+                done += received;
+            }
+        }
+        items.push(Item {
+            id: rows.int(r, 0),
+            url: rows.text(r, 1),
+            path: rows.text(r, 2),
+            name: rows.text(r, 3),
+            size,
+            received,
+            state,
+            sha256: rows.text(r, 8),
+            status: status_text(state, size, received, speed, error),
+            progress: if size > 0 { received as f32 / size as f32 } else { -1.0 },
+        });
+    }
+    rows.free();
+    let any : bool = items.len() > 0;
+    b.downloads.items = items;
+    b.downloads.active = active;
+    b.downloads.progress = if total > 0 { done as f32 / total as f32 } else { 0.0 };
+    b.downloads.summary = if active > 0 { f"Pobieranie: {active}" } else { "Pobrane" };
+    if any {
+        b.downloads.visible = true;
+    }
+    b.dirty = true;
+}
+
+fn status_text(state : i64, size : i64, received : i64, speed : i64, error : str) -> str {
+    if state == db::DL_DONE {
+        return f"Gotowe  ·  {strings::size(received)}";
+    }
+    if state == db::DL_FAILED {
+        return f"Błąd: {error}  ·  {strings::size(received)} pobrane, można wznowić";
+    }
+    if state == db::DL_CANCELLED {
+        return "Anulowane";
+    }
+    let amount : str = if size > 0 { f"{strings::size(received)} z {strings::size(size)}" } else { strings::size(received) };
+    if state == db::DL_PAUSED {
+        return f"Wstrzymane  ·  {amount}";
+    }
+    if speed > 0 {
+        let left : str = if size > received { f"  ·  zostało {strings::duration((size - received) / speed)}" } else { "" };
+        return f"{amount}  ·  {strings::size(speed)}/s{left}";
+    }
+    f"{amount}  ·  łączenie…"
+}
+
+// Starts downloading `url` into the user's download folder.
+public fn start(mut b : Browser, url : str) -> unit {
+    let id : i64 = db::download_start(url, "", "");
+    if id == 0 {
+        b.show_toast(f"Nie można pobrać: {url}");
+        return;
+    }
+    b.downloads.visible = true;
+    refresh(b);
+    let mut name : str = url;
+    for k in 0..b.downloads.items.len() {
+        if b.downloads.items[k].id == id {
+            name = b.downloads.items[k].name;
+        }
+    }
+    b.show_toast(f"Pobieranie: {name}");
+}
+
+public fn pause(mut b : Browser, id : i64) -> unit { db::download_pause(id); }
+public fn resume(mut b : Browser, id : i64) -> unit { db::download_resume(id); }
+public fn cancel(mut b : Browser, id : i64) -> unit { db::download_cancel(id); }
+public fn forget(mut b : Browser, id : i64) -> unit { db::download_forget(id); refresh(b); }
+
+public fn verify(mut b : Browser, id : i64, expected : str) -> unit {
+    let result : u32 = db::download_verify(id, strings::trim(expected));
+    if result == 1 {
+        b.show_toast("Suma SHA-256 się zgadza: plik jest taki, jak podano.");
+    } elif result == 0 {
+        b.show_toast("Suma SHA-256 NIE zgadza się: plik jest inny niż podano!");
+    } else {
+        b.show_toast("Plik nie jest jeszcze pobrany.");
+    }
+}
+
+public fn set_limit(mut b : Browser, index : i64) -> unit {
+    b.downloads.limit = index;
+    db::downloads_set_limit(limit_value(index));
+}
+
+const ROW_H : f32 = 74.0;
+
+public fn draw(mut b : Browser, column : Rect, top : f32) -> f32 {
+    let x : f32 = column.x;
+    let w : f32 = column.w;
+    let mut y : f32 = top + 22.0;
+    ui::heading(b, x, y, "Pobrane");
+    y += 22.0;
+    let folder : str = b.downloads.folder;
+    b.canvas.text(theme::FONT_UI, folder, x, y, theme::SMALL_FONT_SIZE, theme::text_dim());
+    y += 18.0;
+
+    b.canvas.text(theme::FONT_UI, "Limit prędkości", x, y + 18.0, theme::SMALL_FONT_SIZE, theme::text_dim());
+    let labels : [str] = ["Bez limitu", "5 MB/s", "1 MB/s", "250 KB/s"];
+    let selected : usize = b.downloads.limit as usize;
+    ui::segments(b, geom::rect(x + 100.0, y + 4.0, geom::min_f(380.0, w - 100.0), 28.0), labels, selected, actions::DL_LIMIT, 0);
+    y += 48.0;
+
+    let count : usize = b.downloads.items.len();
+    if count == 0 {
+        b.canvas.text(theme::FONT_UI, "Nic jeszcze nie pobrano. Linki do plików (zip, pdf, iso…) pobierają się same;",
+            x, y + 10.0, theme::FONT_SIZE, theme::text_dim());
+        b.canvas.text(theme::FONT_UI, "inne można pobrać z menu strony (prawy przycisk na linku → „Pobierz link”).",
+            x, y + 30.0, theme::FONT_SIZE, theme::text_dim());
+        return y + 50.0;
+    }
+    for k in 0..count {
+        let item : Item = b.downloads.items[k];
+        draw_row(b, item, geom::rect(x - 10.0, y, w + 20.0, ROW_H - 6.0));
+        y += ROW_H;
+    }
+    y
+}
+
+fn draw_row(mut b : Browser, item : Item, r : Rect) -> unit {
+    ui::row(b, r, actions::SWALLOW, item.id, menu::MENU_DOWNLOAD);
+    let x : f32 = r.x + 12.0;
+    let buttons_w : f32 = 120.0;
+    let text_w : f32 = r.w - 24.0 - buttons_w;
+    ui::label(b, geom::rect(x, r.y + 6.0, text_w, 20.0), item.name, theme::FONT_SIZE, theme::text());
+    let status_color : Color = if item.state == db::DL_FAILED { theme::danger() }
+        elif item.state == db::DL_DONE { theme::success() } else { theme::text_dim() };
+    ui::label(b, geom::rect(x, r.y + 26.0, text_w, 18.0), item.status, theme::SMALL_FONT_SIZE, status_color);
+
+    let running : bool = item.state == db::DL_RUNNING or item.state == db::DL_QUEUED;
+    if item.state == db::DL_DONE {
+        let sha : str = if item.sha256.len() >= 16 { f"SHA-256  {item.sha256[0..16]}…" } else { "" };
+        ui::label(b, geom::rect(x, r.y + 44.0, text_w, 16.0), sha, theme::SMALL_FONT_SIZE - 1.0, theme::text_dim());
+    } else {
+        // Progress bar.
+        let bar : Rect = geom::rect(x, r.y + 50.0, text_w, 4.0);
+        b.canvas.fill(bar, 2.0, theme::border());
+        if item.progress > 0.0 {
+            b.canvas.fill(geom::rect(bar.x, bar.y, bar.w * geom::min_f(item.progress, 1.0), bar.h), 2.0,
+                if running { theme::accent() } else { color::faded(theme::icon(), 0.5) });
+        }
+    }
+
+    // Buttons on the right.
+    let mut bx : f32 = r.right() - 12.0 - 28.0;
+    let by : f32 = r.y + (r.h - 28.0) / 2.0;
+    if item.state == db::DL_DONE or item.state == db::DL_CANCELLED {
+        ui::close_button(b, geom::rect(bx, by, 28.0, 28.0), actions::DL_FORGET, item.id);
+        bx -= 36.0;
+        if item.state == db::DL_DONE {
+            let bw : f32 = ui::button_width(b, "Sprawdź");
+            ui::button(b, geom::rect(bx + 28.0 - bw, by, bw, 28.0), "Sprawdź", actions::DL_VERIFY, item.id, false);
+        }
+    } else {
+        ui::close_button(b, geom::rect(bx, by, 28.0, 28.0), actions::DL_CANCEL, item.id);
+        bx -= 36.0;
+        let toggle : Rect = geom::rect(bx, by, 28.0, 28.0);
+        let action : i32 = if running { actions::DL_PAUSE } else { actions::DL_RESUME };
+        if ui::is_hot(b, action, item.id) {
+            b.canvas.circle(toggle.center_x(), toggle.center_y(), 14.0, theme::surface_active());
+        }
+        if running {
+            icons::pause(b.canvas, toggle, theme::icon());
+        } else {
+            icons::play(b.canvas, toggle, theme::icon());
+        }
+        ui::zone(b, toggle, action, item.id);
+    }
+}

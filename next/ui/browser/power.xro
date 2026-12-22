@@ -1,0 +1,169 @@
+// browser::power — sleeping tabs and the low-power mode.
+//
+// A sleeping tab gives its engine view back (the page's memory and CPU) and keeps
+// only its state: address, title, icon, zoom and scroll position. Activating it
+// creates a new view, loads the address and scrolls back (Browser::wake_tab).
+// Before sleeping, the page is asked for its scroll position (SCROLL_SCRIPT);
+// a page that does not answer within PROBE_TIMEOUT sleeps anyway.
+//
+// Tabs in the background sleep by themselves after the time chosen on the
+// sessions screen (setting "sleep_after"), never while they play a film or wait
+// for a permission answer. Restored sessions start asleep, so a hundred tabs cost
+// nothing until they are opened.
+//
+// Low-power mode (setting "low_power") also sleeps background tabs after
+// LOW_POWER_MINUTES at the latest and limits the window to LOW_POWER_FPS.
+
+use import gfx::window;
+use crate::browser::db;
+use crate::browser::state::Browser;
+use crate::browser::strings;
+use crate::browser::tab::Tab;
+use crate::browser::web;
+use crate::browser::web::WebEvent;
+
+public const LOW_POWER_FPS : f64 = 30.0;
+const LOW_POWER_MINUTES : i64 = 5;
+const PROBE_TIMEOUT : f64 = 2.0;
+// How often background tabs are checked (seconds).
+const CHECK_EVERY : f64 = 20.0;
+const SCROLL_SCRIPT : str = "Math.round(window.scrollY || 0)";
+
+public struct Power {
+    public low : bool,
+    // Index into SLEEP_MINUTES (see `minutes`).
+    public sleep_index : i64,
+    public checked_at : f64,
+}
+
+public fn new() -> Power = Power { low: false, sleep_index: 2, checked_at: 0.0 };
+
+// The choices of the sessions screen: never, 5 min, 30 min, 2 h.
+public fn sleep_labels() -> [str] = ["Nigdy", "5 min", "30 min", "2 godz."];
+
+fn minutes(index : i64) -> i64 {
+    if index == 1 { return 5; }
+    if index == 2 { return 30; }
+    if index == 3 { return 120; }
+    0
+}
+
+public fn load(mut b : Browser) -> unit {
+    b.power.low = db::setting("low_power", 0) == 1;
+    b.power.sleep_index = db::setting("sleep_after", 2);
+}
+
+public fn set_sleep_after(mut b : Browser, index : i64) -> unit {
+    if index < 0 or index > 3 {
+        return;
+    }
+    b.power.sleep_index = index;
+    db::set_setting("sleep_after", index);
+}
+
+public fn set_low_power(mut b : Browser, on : bool) -> unit {
+    b.power.low = on;
+    db::set_setting("low_power", if on { 1 } else { 0 });
+    b.show_toast(if on { "Tryb oszczędny włączony: karty w tle zasypiają po 5 min, najwyżej 30 klatek/s." }
+        else { "Tryb oszczędny wyłączony." });
+    if on {
+        b.power.checked_at = 0.0;       // check the background tabs right away
+    }
+}
+
+// Minimum time between two frames (0 = no limit).
+public fn frame_interval(b : Browser) -> f64 = if b.power.low { 1.0 / LOW_POWER_FPS } else { 0.0 };
+
+// After how many seconds in the background a tab sleeps (0 = never).
+fn sleep_after_seconds(b : Browser) -> f64 {
+    let mut m : i64 = minutes(b.power.sleep_index);
+    if b.power.low and (m == 0 or m > LOW_POWER_MINUTES) {
+        m = LOW_POWER_MINUTES;
+    }
+    (m * 60) as f64
+}
+
+// Whether tab `i` may go to sleep now.
+fn can_sleep(b : Browser, i : usize) -> bool {
+    let t : Tab = b.tabs[i];
+    i != b.active and t.is_web() and t.view != 0 and not t.asleep and t.sleep_probe == 0
+        and not t.has_video and t.permission == 0 and t.url.len() > 0
+}
+
+// Puts tab `i` to sleep (first asking the page where it is scrolled).
+public fn sleep_tab(mut b : Browser, i : usize) -> bool {
+    if i >= b.tabs.len() or not can_sleep(b, i) {
+        return false;
+    }
+    let view : u32 = b.tabs[i].view;
+    b.tabs[i].sleep_probe = web::eval(view, SCROLL_SCRIPT);
+    b.tabs[i].sleep_asked_at = window::time();
+    if b.tabs[i].sleep_probe == 0 {
+        finish_sleep(b, i);
+    }
+    true
+}
+
+// Every tab but the active one.
+public fn sleep_others(mut b : Browser) -> unit {
+    let mut n : i64 = 0;
+    for i in 0..b.tabs.len() {
+        if sleep_tab(b, i) {
+            n += 1;
+        }
+    }
+    b.show_toast(if n == 0 { "Nie ma kart do uśpienia." }
+        else { f"Usypiam karty: {n}" });
+}
+
+// A SCRIPT_RESULT: true if it was the scroll position asked for by `sleep_tab`.
+public fn on_result(mut b : Browser, i : usize, e : WebEvent) -> bool {
+    let probe : u32 = b.tabs[i].sleep_probe;
+    if probe == 0 or e.value as u32 != probe {
+        return false;
+    }
+    b.tabs[i].scroll = strings::parse_int(e.text) ?? 0;
+    finish_sleep(b, i);
+    true
+}
+
+fn finish_sleep(mut b : Browser, i : usize) -> unit {
+    b.tabs[i].sleep_probe = 0;
+    if i == b.active {
+        return;            // it was activated meanwhile: stay awake
+    }
+    let view : u32 = b.tabs[i].view;
+    web::destroy_view(view);
+    b.tabs[i].view = 0;
+    b.tabs[i].asleep = true;
+    b.tabs[i].loading = false;
+    b.tabs[i].text_probe = 0;
+    b.tabs[i].view_width = 0;
+    b.tabs[i].view_height = 0;
+    b.dirty = true;
+}
+
+// Each loop turn: finish sleeps whose page did not answer, and now and then put
+// the tabs that stayed long enough in the background to sleep.
+public fn tick(mut b : Browser) -> unit {
+    let now : f64 = window::time();
+    for i in 0..b.tabs.len() {
+        if b.tabs[i].sleep_probe != 0 and now - b.tabs[i].sleep_asked_at > PROBE_TIMEOUT {
+            finish_sleep(b, i);
+        }
+    }
+    if now - b.power.checked_at < CHECK_EVERY {
+        return;
+    }
+    b.power.checked_at = now;
+    let after : f64 = sleep_after_seconds(b);
+    if after <= 0.0 {
+        return;
+    }
+    for i in 0..b.tabs.len() {
+        let idle : f64 = now - b.tabs[i].last_active;
+        if idle >= after {
+            sleep_tab(b, i);
+        }
+    }
+}

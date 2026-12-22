@@ -1,16 +1,26 @@
 //! Servo → LumiWeb: turns `WebViewDelegate` callbacks into `lw_*` events.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
-use dpi::PhysicalSize;
 use euclid::Scale;
+use http::header::{HeaderMap, HeaderValue, LOCATION};
+use http::StatusCode;
 use lumi_engine_common::{kind, Events, Pixels};
+use lumi_webext::{Decision, Registry};
+use lumi_sitepolicy::key;
 use servo::{
-    CreateNewWebViewRequest, Cursor, LoadStatus, PixelFormat, RenderingContext, SoftwareRenderingContext, WebView,
-    WebViewDelegate, WebViewId,
+    CreateNewWebViewRequest, Cursor, LoadStatus, NavigationRequest, PermissionFeature, PermissionRequest, PixelFormat,
+    RenderingContext, SoftwareRenderingContext, WebResourceLoad, WebResourceResponse, WebView, WebViewDelegate,
+    WebViewId,
 };
+
+use crate::blocker::{self, Blocker};
+use crate::downloads;
+use crate::extensions;
+use crate::logins::Logins;
 use url::Url;
 
 /// Favicon converted to premultiplied RGBA8.
@@ -30,10 +40,24 @@ pub struct Delegate {
     /// Size and scale for views created by pages: the size of the last view we made.
     default_size: Cell<(u32, u32, f32)>,
     print_console: bool,
+    /// Installed Firefox extensions (their network rules are applied here).
+    extensions: Arc<Registry>,
+    /// Views whose current page an extension let through entirely
+    /// (declarativeNetRequest `allowAllRequests`).
+    allow_all: RefCell<HashSet<WebViewId>>,
+    /// The built-in ad and tracker blocker.
+    blocker: Blocker,
+    /// Requests blocked on each view's current page.
+    blocked: RefCell<HashMap<u32, u32>>,
+    /// Permission requests waiting for the user, by request id.
+    pending_permissions: RefCell<HashMap<u32, PermissionRequest>>,
+    next_permission: Cell<u32>,
+    /// The password manager's login reports (see logins.rs).
+    pub logins: Logins,
 }
 
 impl Delegate {
-    pub fn new(events: Events) -> Self {
+    pub fn new(events: Events, extensions: Arc<Registry>, blocker: Blocker) -> Self {
         Self {
             events,
             ids: RefCell::default(),
@@ -41,7 +65,35 @@ impl Delegate {
             opened: RefCell::default(),
             default_size: Cell::new((800, 600, 1.0)),
             print_console: std::env::var_os("LUMIWEB_CONSOLE").is_some(),
+            extensions,
+            allow_all: RefCell::default(),
+            blocker,
+            blocked: RefCell::default(),
+            pending_permissions: RefCell::default(),
+            next_permission: Cell::new(0),
+            logins: Logins::new(),
         }
+    }
+
+    pub fn blocked_count(&self, id: u32) -> u32 {
+        self.blocked.borrow().get(&id).copied().unwrap_or(0)
+    }
+
+    /// The user's answer to a PERMISSION_REQUEST.
+    pub fn permission_reply(&self, request: u32, allow: bool) {
+        if let Some(pending) = self.pending_permissions.borrow_mut().remove(&request) {
+            if allow { pending.allow() } else { pending.deny() }
+        }
+    }
+
+    fn count_blocked(&self, id: u32) {
+        let count = {
+            let mut blocked = self.blocked.borrow_mut();
+            let count = blocked.entry(id).or_insert(0);
+            *count += 1;
+            *count
+        };
+        self.events.push_value(kind::BLOCKED_COUNT, id, count as f32);
     }
 
     pub fn register(&self, webview: WebViewId, id: u32) {
@@ -51,6 +103,7 @@ impl Delegate {
     pub fn unregister(&self, webview: WebViewId) {
         if let Some(id) = self.ids.borrow_mut().remove(&webview) {
             self.favicons.borrow_mut().remove(&id);
+            self.blocked.borrow_mut().remove(&id);
         }
     }
 
@@ -102,6 +155,90 @@ const RETRY_SVG_FAVICON: &str = r#"(() => {
 })();"#;
 
 impl WebViewDelegate for Delegate {
+    /// Every request of every page: extensions' declarativeNetRequest rules, then
+    /// the built-in blocker, may block or redirect it. Returning without touching
+    /// `load` lets it through.
+    fn load_web_resource(&self, webview: WebView, load: WebResourceLoad) {
+        let request = load.request();
+        let top_level = extensions::is_top_level(request);
+        let id = self.id(&webview);
+        if top_level {
+            self.blocked.borrow_mut().remove(&id);
+            self.events.push_value(kind::BLOCKED_COUNT, id, 0.0);
+        }
+        if !top_level && self.allow_all.borrow().contains(&webview.id()) {
+            return;
+        }
+        // The page's host: for a new page, the one being loaded.
+        let page_host = if top_level {
+            request.url.host_str().map(String::from)
+        } else {
+            webview.url().and_then(|u| u.host_str().map(String::from))
+        };
+        let mut decision = extensions::decide(&self.extensions, request, page_host.as_deref());
+        if decision == Decision::Continue && blocker::enabled_for(page_host.as_deref()) {
+            decision = extensions::decide_with(request, page_host.as_deref(), |r| self.blocker.decide(r));
+        }
+        if top_level {
+            let mut allow_all = self.allow_all.borrow_mut();
+            if decision == Decision::AllowAll { allow_all.insert(webview.id()) } else { allow_all.remove(&webview.id()) };
+        }
+        match decision {
+            Decision::Continue | Decision::AllowAll => {}
+            // Cancelling makes it a network error, as a blocked request is in Firefox.
+            Decision::Block => {
+                self.count_blocked(id);
+                let url = request.url.clone().into_url();
+                load.intercept(WebResourceResponse::new(url)).cancel();
+            }
+            Decision::Redirect(target) => {
+                let url = request.url.clone().into_url();
+                let mut headers = HeaderMap::new();
+                if let Ok(location) = HeaderValue::from_str(target.as_str()) {
+                    headers.insert(LOCATION, location);
+                }
+                let response = WebResourceResponse::new(url).status_code(StatusCode::FOUND).headers(headers);
+                load.intercept(response).finish();
+            }
+        }
+    }
+
+    /// Links to files (archives, installers…) are downloads: the UI saves them
+    /// instead of the tab showing an error page.
+    fn request_navigation(&self, webview: WebView, navigation: NavigationRequest) {
+        if downloads::is_download(&navigation.url) {
+            self.events.push_text(kind::DOWNLOAD_REQUESTED, self.id(&webview), navigation.url.to_string());
+            navigation.deny();
+        } else {
+            navigation.allow();
+        }
+    }
+
+    /// Camera, microphone, location, notifications: the site's setting decides;
+    /// without one the UI asks the user (PERMISSION_REQUEST, answered by
+    /// `permission_reply`). Features LumiWeb has no setting for are denied.
+    fn request_permission(&self, webview: WebView, request: PermissionRequest) {
+        let key = match request.feature() {
+            PermissionFeature::Camera => key::CAMERA,
+            PermissionFeature::Microphone => key::MICROPHONE,
+            PermissionFeature::Geolocation => key::GEOLOCATION,
+            PermissionFeature::Notifications => key::NOTIFICATIONS,
+            _ => return request.deny(),
+        };
+        let host = webview.url().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+        match lumi_sitepolicy::get(&host, key) {
+            lumi_sitepolicy::ALLOW => request.allow(),
+            lumi_sitepolicy::BLOCK => request.deny(),
+            _ => {
+                let id = self.next_permission.get().wrapping_add(1).max(1);
+                self.next_permission.set(id);
+                self.pending_permissions.borrow_mut().insert(id, request);
+                let domain = lumi_sitepolicy::normalize(&host);
+                self.events.push_full(kind::PERMISSION_REQUEST, self.id(&webview), format!("{key}\t{domain}"), id as f32);
+            }
+        }
+    }
+
     fn notify_new_frame_ready(&self, webview: WebView) {
         self.events.push(kind::FRAME_READY, self.id(&webview));
     }
@@ -141,7 +278,14 @@ impl WebViewDelegate for Delegate {
         self.events.push_value(kind::CURSOR_CHANGED, self.id(&webview), cursor_number(cursor) as f32);
     }
 
-    fn show_console_message(&self, _webview: WebView, level: servo::ConsoleLogLevel, message: String) {
+    fn show_console_message(&self, webview: WebView, level: servo::ConsoleLogLevel, message: String) {
+        // Login reports of the password manager (logins.rs) are never printed.
+        if self.logins.is_report(&message) {
+            if let Some(text) = self.logins.take(&message, webview.url().as_ref()) {
+                self.events.push_text(kind::LOGIN_SUBMITTED, self.id(&webview), text);
+            }
+            return;
+        }
         // Development aid: LUMIWEB_CONSOLE=1 prints the pages' console to stderr.
         if self.print_console {
             eprintln!("[page {level:?}] {message}");
@@ -176,7 +320,7 @@ impl WebViewDelegate for Delegate {
 
     fn request_create_new(&self, parent: WebView, request: CreateNewWebViewRequest) {
         let (width, height, scale) = self.default_size.get();
-        let Ok(context) = SoftwareRenderingContext::new(PhysicalSize::new(width, height)) else { return };
+        let Ok(context) = crate::new_context(width, height) else { return };
         let context = Rc::new(context);
         let mut builder = request
             .builder(context.clone() as Rc<dyn RenderingContext>)

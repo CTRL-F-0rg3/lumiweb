@@ -176,11 +176,11 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let (x, y) = self.windows.get(window).map_or((0.0, 0.0), |s| (s.cursor_x, s.cursor_y));
-                let (dx, dy) = match delta {
-                    MouseScrollDelta::LineDelta(dx, dy) => (dx * WHEEL_LINE_PX, dy * WHEEL_LINE_PX),
-                    MouseScrollDelta::PixelDelta(p) => (p.x as f32, p.y as f32),
+                let (dx, dy, in_lines) = match delta {
+                    MouseScrollDelta::LineDelta(dx, dy) => (dx * WHEEL_LINE_PX, dy * WHEEL_LINE_PX, 1),
+                    MouseScrollDelta::PixelDelta(p) => (p.x as f32, p.y as f32, 0),
                 };
-                self.push(Event { kind: kind::WHEEL, x, y, dx, dy, ..base });
+                self.push(Event { kind: kind::WHEEL, x, y, dx, dy, button: in_lines, ..base });
             }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput { event: key_event, .. } => {

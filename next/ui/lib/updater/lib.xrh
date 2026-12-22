@@ -1,0 +1,13 @@
+// updater — raw bindings to next/native/lumiupdate (Rust: runs next/update.sh).
+//
+// Application code uses browser/update.xro, not these functions directly.
+// Same rules as lumigfx: strings go in as (text, len), returned `str` must be copied
+// at once with f"{...}".
+
+public extern fn lu_init(wake : usize) -> unit;          // wake = lg_wake_callback()
+public extern fn lu_check() -> unit;                     // is a newer version on GitHub?
+public extern fn lu_install() -> unit;                   // fetch, build, install it
+public extern fn lu_state() -> u32;                      // see browser/update.xro
+public extern fn lu_changes() -> u32;                    // grows on every change of state/message
+public extern fn lu_message() -> str;                    // latest text for the user
+public extern fn lu_restart(url : str, url_len : usize) -> u32;    // 1 = started: quit now

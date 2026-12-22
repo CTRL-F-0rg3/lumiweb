@@ -50,6 +50,8 @@ pub struct Event {
     pub dx: f32,
     pub dy: f32,
     /// 1 = left, 2 = right, 3 = middle, 4 = back, 5 = forward.
+    /// WHEEL: 1 = the delta came in lines (a mouse wheel's notches), 0 = in pixels (a
+    /// touchpad, already smooth).
     pub button: i32,
     /// One of [`keys`] for named keys, 0 for character keys.
     pub key: i32,

@@ -1,0 +1,101 @@
+// browser::prompt — a small dialog asking for one line of text.
+//
+// `open` shows it for a command (actions.xro); Enter or "OK" hands the text to
+// `actions::prompt_done` with that command and its argument; Escape or "Anuluj"
+// closes it. While it is open, keys go to its field and clicks outside are ignored.
+
+use import gfx::geom;
+use import gfx::geom::Rect;
+use import gfx::window::Event;
+use crate::browser::actions;
+use crate::browser::state::Browser;
+use crate::browser::text_field;
+use crate::browser::text_field::TextField;
+use crate::browser::theme;
+use crate::browser::ui;
+
+public struct Prompt {
+    public open : bool,
+    public title : str,
+    public hint : str,
+    public field : TextField,
+    public action : i32,
+    public arg : i64,
+}
+
+public fn new() -> Prompt = Prompt { open: false, title: "", hint: "", field: text_field::new(), action: 0, arg: 0 };
+
+public fn open(mut b : Browser, title : str, hint : str, initial : str, action : i32, arg : i64) -> unit {
+    b.close_overlays();
+    b.address.blur();
+    b.query.blur();
+    b.prompt.open = true;
+    b.prompt.title = title;
+    b.prompt.hint = hint;
+    b.prompt.action = action;
+    b.prompt.arg = arg;
+    b.prompt.field.set_text(initial);
+    b.prompt.field.focus();
+    b.dirty = true;
+}
+
+// The same for a password: the field shows dots.
+public fn open_secret(mut b : Browser, title : str, hint : str, action : i32, arg : i64) -> unit {
+    open(b, title, hint, "", action, arg);
+    b.prompt.field.secret = true;
+}
+
+public fn close(mut b : Browser) -> unit {
+    b.prompt.open = false;
+    b.prompt.field.blur();
+    if b.prompt.field.secret {
+        b.prompt.field.set_text("");
+        b.prompt.field.secret = false;
+    }
+    b.dirty = true;
+}
+
+public fn submit(mut b : Browser) -> unit {
+    let text : str = b.prompt.field.text;
+    let action : i32 = b.prompt.action;
+    let arg : i64 = b.prompt.arg;
+    close(b);
+    actions::prompt_done(b, action, arg, text);
+}
+
+// A key or text event while the dialog is open.
+public fn handle(mut b : Browser, e : Event) -> unit {
+    let result : i32 = b.prompt.field.handle(e);
+    if result == text_field::SUBMITTED {
+        submit(b);
+    } elif result == text_field::CANCELLED {
+        close(b);
+    }
+    b.dirty = true;
+}
+
+public fn draw(mut b : Browser, width : f32, height : f32) -> unit {
+    if not b.prompt.open {
+        return;
+    }
+    // Dim everything and catch clicks outside the dialog.
+    let all : Rect = geom::rect(0.0, 0.0, width, height);
+    b.canvas.fill(all, 0.0, theme::shadow());
+    ui::zone(b, all, actions::SWALLOW, 0);
+
+    let w : f32 = geom::min_f(440.0, width - 40.0);
+    let r : Rect = geom::rect((width - w) / 2.0, height * 0.28, w, 148.0);
+    ui::panel(b, r);
+    ui::zone(b, r, actions::SWALLOW, 0);
+    let title : str = b.prompt.title;
+    b.canvas.text(theme::FONT_UI, title, r.x + 20.0, r.y + 34.0, theme::FONT_SIZE + 3.0, theme::text());
+    let field : TextField = b.prompt.field;
+    let hint : str = b.prompt.hint;
+    ui::text_input(b, geom::rect(r.x + 20.0, r.y + 50.0, r.w - 40.0, 32.0), field, hint, actions::FOCUS_PROMPT, 0);
+
+    let ok_w : f32 = 84.0;
+    let ok : Rect = geom::rect(r.right() - 20.0 - ok_w, r.bottom() - 46.0, ok_w, 30.0);
+    let cancel_w : f32 = ui::button_width(b, "Anuluj");
+    ui::button(b, ok, "OK", actions::PROMPT_OK, 0, true);
+    ui::button(b, geom::rect(ok.x - 10.0 - cancel_w, ok.y, cancel_w, 30.0), "Anuluj", actions::PROMPT_CANCEL, 0, false);
+}

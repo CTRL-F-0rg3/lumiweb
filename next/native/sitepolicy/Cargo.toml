@@ -1,0 +1,9 @@
+[package]
+name = "lumi-sitepolicy"
+version = "0.1.0"
+edition = "2021"
+description = "Per-domain settings shared by LumiWeb's engine backend and its patched Servo crates"
+license = "MIT"
+
+# No dependencies on purpose: the patched servo-script depends on this crate too.
+[dependencies]

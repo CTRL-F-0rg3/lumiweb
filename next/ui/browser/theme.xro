@@ -1,28 +1,45 @@
 // browser::theme — colours and sizes of the browser chrome, in one place.
 //
-// Palette taken from the first LumiWeb (purple night + blue accent).
+// Palette: Firefox's dark Ash theme (grey window gradient) + LumiWeb's blue accent.
 // TODO(ui): load from ~/.config/lumiweb/theme so theme_engine can drive it.
 
 use import gfx::color;
 use import gfx::color::Color;
+use import gfx::color::Stop;
 
 // --- sizes (logical px) ------------------------------------------------------------
-public const SIDEBAR_WIDTH : f32 = 60.0;
-public const TOOLBAR_HEIGHT : f32 = 48.0;
-public const CONTENT_MARGIN : f32 = 8.0;
-public const CONTENT_RADIUS : f32 = 12.0;
-public const WINDOW_RADIUS : f32 = 14.0;      // corners of the (non-maximised) window
-public const TAB_SIZE : f32 = 40.0;           // square tile of one tab icon
-public const TAB_GAP : f32 = 6.0;
-public const TAB_RADIUS : f32 = 11.0;
-public const FAVICON_SIZE : f32 = 20.0;
-public const BUTTON_SIZE : f32 = 32.0;
-public const BUTTON_RADIUS : f32 = 9.0;
-public const URLBAR_HEIGHT : f32 = 34.0;
-public const URLBAR_RADIUS : f32 = 10.0;
+// Compact on purpose; layout.xro and draw.xro derive the rest from these.
+public const SIDEBAR_WIDTH : f32 = 48.0;       // collapsed: icons only
+public const SIDEBAR_EXPANDED : f32 = 240.0;   // on hover or when pinned: titles and groups
+public const SIDEBAR_HOVER_DELAY : f64 = 0.35; // seconds over the sidebar before it expands
+public const ROW_HEIGHT : f32 = 32.0;          // a tab in the sidebar
+public const ROW_GAP : f32 = 2.0;
+public const GROUP_ROW_HEIGHT : f32 = 22.0;    // a group's header in the sidebar
+public const INDENT_COLLAPSED : f32 = 3.0;     // per tree level, icons only
+public const INDENT_EXPANDED : f32 = 14.0;     // per tree level, with titles
+public const MAX_DEPTH : i32 = 6;              // deeper levels are drawn at this one
+public const TOOLBAR_HEIGHT : f32 = 38.0;
+public const CONTENT_MARGIN : f32 = 6.0;
+public const CONTENT_RADIUS : f32 = 10.0;
+public const WINDOW_RADIUS : f32 = 12.0;      // corners of the (non-maximised) window
+public const TAB_SIZE : f32 = 32.0;           // square tile of one tab icon
+public const TAB_GAP : f32 = 4.0;
+public const TAB_RADIUS : f32 = 16.0;          // = TAB_SIZE / 2: round tiles, pill rows
+public const FAVICON_SIZE : f32 = 16.0;
+public const BUTTON_SIZE : f32 = 28.0;
+public const BUTTON_RADIUS : f32 = 8.0;
+public const URLBAR_HEIGHT : f32 = 28.0;
+public const URLBAR_RADIUS : f32 = 8.0;
 public const RESIZE_BORDER : f32 = 5.0;       // grab area for resizing the frameless window
-public const FONT_SIZE : f32 = 14.0;
-public const SMALL_FONT_SIZE : f32 = 12.0;
+public const FONT_SIZE : f32 = 13.0;
+public const SMALL_FONT_SIZE : f32 = 11.0;
+public const TITLE_FONT_SIZE : f32 = 20.0;     // headings of LumiWeb's own screens
+public const READER_FONT_SIZE : f32 = 17.0;
+public const MENU_ROW : f32 = 28.0;
+public const MENU_WIDTH : f32 = 250.0;
+public const PANEL_WIDTH : f32 = 320.0;        // popovers under the toolbar (site, notes)
+public const SCREEN_PADDING : f32 = 28.0;      // margin of LumiWeb's own screens
+public const SCREEN_MAX_WIDTH : f32 = 860.0;
 
 // How web pages are coloured: one of web::SCHEME_* (see browser/web.xro).
 public const PAGE_SCHEME : u32 = 2;           // force dark
@@ -31,22 +48,80 @@ public const PAGE_SCHEME : u32 = 2;           // force dark
 public const FONT_UI : usize = 0;
 
 // --- colours -----------------------------------------------------------------------
-public fn background() -> Color = color::hex(0x0d0816);
-public fn sidebar() -> Color = color::hex(0x120a1c);
-public fn toolbar() -> Color = color::hex(0x170d26);
-public fn surface() -> Color = color::hex(0x1f1433);
-public fn surface_hover() -> Color = color::hex_alpha(0xffffff, 0.08);
-public fn surface_active() -> Color = color::hex_alpha(0xffffff, 0.14);
+// The "Ash" look of Firefox's dark theme (nova-ash@mozilla.org): a grey gradient
+// across the whole window, with the sidebar and toolbar see-through on top of it,
+// and LumiWeb's blue as the accent.
+
+// The window background: linear-gradient(90deg, #3F3E42 0%, #252428 60%, #171519 100%).
+public fn frame_stops() -> [Stop] = [
+    color::stop(0.0, color::hex(0x3f3e42)),
+    color::stop(0.6, color::hex(0x252428)),
+    color::stop(1.0, color::hex(0x171519)),
+];
+public fn frame_start() -> Color = color::hex(0x3f3e42);   // left end: under the sidebar tiles
+public fn background() -> Color = color::hex(0x121114);    // solid fallback, dark text on pills
+public fn sidebar() -> Color = color::hex_alpha(0x000000, 0.10);   // tint over the gradient
+public fn toolbar() -> Color = color::hex_alpha(0x000000, 0.20);
+public fn field() -> Color = color::hex(0x1d1b1f);          // address bar and text fields
+public fn field_hover() -> Color = color::hex(0x232125);
+public fn field_focus() -> Color = color::hex(0x272429);
+public fn field_border() -> Color = color::hex(0x3f3e42);
+public fn surface() -> Color = color::hex(0x1d1b1f);        // page card, LumiWeb's screens
+public fn surface_hover() -> Color = color::hex_alpha(0xb7b6ba, 0.16);
+public fn surface_active() -> Color = color::hex_alpha(0xb7b6ba, 0.28);
 public fn border() -> Color = color::hex_alpha(0xffffff, 0.08);
-public fn text() -> Color = color::hex(0xf2eefa);
-public fn text_dim() -> Color = color::hex_alpha(0xf2eefa, 0.55);
-public fn icon() -> Color = color::hex(0xc9c2d9);
-public fn icon_disabled() -> Color = color::hex_alpha(0xc9c2d9, 0.3);
+public fn text() -> Color = color::hex(0xfcfbff);
+public fn text_dim() -> Color = color::hex_alpha(0xfcfbff, 0.55);
+public fn icon() -> Color = color::hex(0xe4e3e8);
+public fn icon_disabled() -> Color = color::hex_alpha(0xe4e3e8, 0.3);
 public fn accent() -> Color = color::hex(0x4a90e2);
-public fn accent_2() -> Color = color::hex(0x6a4bc4);
+public fn accent_2() -> Color = color::hex(0x67666a);
 public fn selection() -> Color = color::hex_alpha(0x4a90e2, 0.35);
 public fn shadow() -> Color = color::hex_alpha(0x000000, 0.45);
-public fn tooltip() -> Color = color::hex(0x2a1d42);
+public fn tooltip() -> Color = color::hex(0x2b2a2e);
+public fn panel() -> Color = color::hex(0x2b2a2e);       // menus, popovers, dialogs
+public fn row_hover() -> Color = color::hex_alpha(0xffffff, 0.06);
+public fn success() -> Color = color::hex(0x3ecf6e);
+public fn warning() -> Color = color::hex(0xf0b429);
+public fn danger() -> Color = color::hex(0xff5f56);
+public fn highlight() -> Color = color::hex_alpha(0xf0b429, 0.28);   // search matches
+
+// Stars over the window's gradient (browser/backdrop.xro): a few tints, as in the night sky.
+public fn star(kind : u64, brightness : f32) -> Color {
+    if kind == 0 { return color::hex_alpha(0xbcd4ff, brightness); }   // blue-white
+    if kind == 1 { return color::hex_alpha(0xffe9c4, brightness); }   // warm
+    color::hex_alpha(0xffffff, brightness)
+}
+
+// Tabs in the sidebar sit in round discs (rows become pills when the sidebar is wide).
+public fn tab_disc() -> Color = color::hex_alpha(0xffffff, 0.05);
+public fn tab_ring() -> Color = color::hex_alpha(0xffffff, 0.10);
+public fn tab_ring_active() -> Color = color::hex_alpha(0x4a90e2, 0.85);
+
+// Tab group colours, chosen by Group.color.
+public const GROUP_COLORS : u32 = 8;
+public fn group_color(index : u32) -> Color {
+    let i : u32 = index % GROUP_COLORS;
+    if i == 0 { return color::hex(0x4a90e2); }
+    if i == 1 { return color::hex(0x9b6bff); }
+    if i == 2 { return color::hex(0x3ecf6e); }
+    if i == 3 { return color::hex(0xf0b429); }
+    if i == 4 { return color::hex(0xff6b81); }
+    if i == 5 { return color::hex(0x2ec4d6); }
+    if i == 6 { return color::hex(0xff8f40); }
+    color::hex(0xa0a4b8)
+}
+public fn group_color_name(index : u32) -> str {
+    let i : u32 = index % GROUP_COLORS;
+    if i == 0 { return "niebieski"; }
+    if i == 1 { return "fioletowy"; }
+    if i == 2 { return "zielony"; }
+    if i == 3 { return "żółty"; }
+    if i == 4 { return "różowy"; }
+    if i == 5 { return "turkusowy"; }
+    if i == 6 { return "pomarańczowy"; }
+    "szary"
+}
 
 // Window buttons (macOS style, as in the first LumiWeb).
 public fn close_button() -> Color = color::hex(0xff5f56);

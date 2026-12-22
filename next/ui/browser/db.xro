@@ -1,0 +1,159 @@
+// browser::db — LumiWeb's own data (native/lumicore: SQLite in the profile), as xore values.
+//
+// Thin layer over lib/data (the ldb_* C functions): passes string lengths and
+// copies returned strings. Lists come back as `Rows`, read cell by cell and freed
+// with `free()`; the modules using them (history.xro, downloads.xro…) copy what
+// they need into their own structs at once.
+
+use import data;
+
+public struct Rows {
+    public handle : u32,
+    public count : u32,
+}
+
+impl Rows {
+    public fn text(self, row : u32, col : u32) -> str = f"{data::ldb_text(self.handle, row, col)}";
+    public fn int(self, row : u32, col : u32) -> i64 = data::ldb_int(self.handle, row, col);
+    public fn free(self) -> unit { data::ldb_free(self.handle); }
+}
+
+fn rows(handle : u32) -> Rows = Rows { handle, count: data::ldb_rows(handle) };
+
+// Opens <profile>/lumiweb.db. `wake` = lumigfx's wake callback (downloads use it).
+public fn open(profile : str, wake : usize) -> unit ! str {
+    if data::ldb_open(profile, profile.len(), wake) == 0 {
+        fail f"{data::ldb_last_error()}";
+    }
+}
+
+public fn now() -> i64 = data::ldb_now();
+// "2026-12-22 18:05", local time.
+public fn format_time(time : i64) -> str = f"{data::ldb_format_time(time)}";
+// "https://www.a.b/c" -> "a.b": the domain settings and filters use.
+public fn domain(url : str) -> str = f"{data::ldb_domain(url, url.len())}";
+public fn write_file(path : str, text : str) -> bool = data::ldb_write_file(path, path.len(), text, text.len()) == 1;
+// Writing a file piece by piece: `write_begin`, `write`…, `write_end` (true = saved).
+public fn write_begin(path : str) -> unit { data::ldb_write_begin(path, path.len()); }
+public fn write(piece : str) -> unit { data::ldb_write_append(piece, piece.len()); }
+public fn write_end() -> bool = data::ldb_write_end() == 1;
+public fn last_error() -> str = f"{data::ldb_last_error()}";
+public fn downloads_dir() -> str = f"{data::ldb_downloads_dir()}";
+
+// --- history ---------------------------------------------------------------------------
+
+public fn history_add(url : str, title : str) -> unit { data::ldb_history_add(url, url.len(), title, title.len()); }
+public fn history_set_text(url : str, body : str) -> unit { data::ldb_history_set_text(url, url.len(), body, body.len()); }
+// Columns: 0 id, 1 url, 2 title, 3 domain, 4 last visit, 5 visits, 6 snippet ([match]).
+public fn history_search(query : str, domain : str, since : i64, until : i64, limit : u32) -> Rows =
+    rows(data::ldb_history_search(query, query.len(), domain, domain.len(), since, until, limit));
+// Columns: 0 domain, 1 pages, 2 last visit.
+public fn history_domains(limit : u32) -> Rows = rows(data::ldb_history_domains(limit));
+public fn history_delete(id : i64) -> unit { data::ldb_history_delete(id); }
+public fn history_delete_domain(domain : str) -> unit { data::ldb_history_delete_domain(domain, domain.len()); }
+
+// --- per-site settings (0 = default) ----------------------------------------------------
+
+public fn site_get(domain : str, key : str) -> i64 = data::ldb_site_get(domain, domain.len(), key, key.len());
+public fn site_set(domain : str, key : str, value : i64) -> unit { data::ldb_site_set(domain, domain.len(), key, key.len(), value); }
+// Columns: 0 domain, 1 key, 2 value.
+public fn site_list() -> Rows = rows(data::ldb_site_list());
+public fn site_reset(domain : str) -> unit { data::ldb_site_reset(domain, domain.len()); }
+
+// --- notes -------------------------------------------------------------------------------
+
+public fn note_add(url : str, selector : str, text : str) -> i64 =
+    data::ldb_note_add(url, url.len(), selector, selector.len(), text, text.len());
+public fn note_update(id : i64, text : str) -> unit { data::ldb_note_update(id, text, text.len()); }
+public fn note_delete(id : i64) -> unit { data::ldb_note_delete(id); }
+// Columns: 0 id, 1 selector, 2 text, 3 created, 4 updated.
+public fn notes_for(url : str) -> Rows = rows(data::ldb_notes_for(url, url.len()));
+// Columns: 0 id, 1 url, 2 selector, 3 text, 4 updated.
+public fn notes_search(query : str) -> Rows = rows(data::ldb_notes_search(query, query.len()));
+
+// --- downloads -----------------------------------------------------------------------------
+
+// States (column 6 of downloads_list).
+public const DL_QUEUED : i64 = 0;
+public const DL_RUNNING : i64 = 1;
+public const DL_PAUSED : i64 = 2;
+public const DL_DONE : i64 = 3;
+public const DL_FAILED : i64 = 4;
+public const DL_CANCELLED : i64 = 5;
+
+// Empty `dir` = the user's download folder, empty `name` = from the URL. 0 = failed.
+public fn download_start(url : str, dir : str, name : str) -> i64 =
+    data::ldb_download_start(url, url.len(), dir, dir.len(), name, name.len());
+public fn download_pause(id : i64) -> unit { data::ldb_download_pause(id); }
+public fn download_resume(id : i64) -> unit { data::ldb_download_resume(id); }
+public fn download_cancel(id : i64) -> unit { data::ldb_download_cancel(id); }
+public fn download_forget(id : i64) -> unit { data::ldb_download_forget(id); }
+// 1 = the file's SHA-256 is `sha256`, 0 = it is not, 2 = not known yet.
+public fn download_verify(id : i64, sha256 : str) -> u32 = data::ldb_download_verify(id, sha256, sha256.len());
+public fn downloads_set_limit(bytes_per_second : u64) -> unit { data::ldb_downloads_set_limit(bytes_per_second); }
+public fn downloads_limit() -> u64 = data::ldb_downloads_limit();
+public fn downloads_changes() -> u32 = data::ldb_downloads_changes();
+public fn downloads_active() -> u32 = data::ldb_downloads_active();
+// Columns: 0 id, 1 url, 2 path, 3 name, 4 size (-1 unknown), 5 received, 6 state,
+// 7 speed B/s, 8 sha256, 9 error, 10 created.
+public fn downloads_list() -> Rows = rows(data::ldb_downloads_list());
+
+// --- browser-wide settings ---------------------------------------------------------------
+
+public fn setting(key : str, default : i64) -> i64 = data::ldb_setting_get(key, key.len(), default);
+public fn set_setting(key : str, value : i64) -> unit { data::ldb_setting_set(key, key.len(), value); }
+
+// --- session snapshots -------------------------------------------------------------------
+
+public fn session_begin(label : str, auto : bool) -> unit { data::ldb_session_begin(label, label.len(), if auto { 1 } else { 0 }); }
+public fn session_tab(id : i64, parent : i64, group : i64, collapsed : bool, active : bool, scroll : i64, url : str, title : str) -> unit {
+    data::ldb_session_tab(id, parent, group, if collapsed { 1 } else { 0 }, if active { 1 } else { 0 }, scroll,
+        url, url.len(), title, title.len());
+}
+public fn session_group(id : i64, name : str, color : i64, collapsed : bool) -> unit {
+    data::ldb_session_group(id, name, name.len(), color, if collapsed { 1 } else { 0 });
+}
+// The snapshot's id; 0 if not stored (no tabs, or automatic and unchanged).
+public fn session_end() -> i64 = data::ldb_session_end();
+// Columns: 0 id, 1 created, 2 label, 3 auto, 4 tabs, 5 first titles.
+public fn sessions_list() -> Rows = rows(data::ldb_sessions_list());
+public fn session_latest() -> i64 = data::ldb_session_latest();
+// Columns: 0 id, 1 parent, 2 group, 3 collapsed, 4 active, 5 scroll, 6 url, 7 title.
+public fn session_tabs(id : i64) -> Rows = rows(data::ldb_session_tabs(id));
+// Columns: 0 id, 1 name, 2 color, 3 collapsed.
+public fn session_groups(id : i64) -> Rows = rows(data::ldb_session_groups(id));
+public fn session_rename(id : i64, label : str) -> unit { data::ldb_session_rename(id, label, label.len()); }
+public fn session_delete(id : i64) -> unit { data::ldb_session_delete(id); }
+
+// When `site` or a subdomain was last visited (0 = never).
+public fn history_last_visit(site : str) -> i64 = data::ldb_history_last_visit(site, site.len());
+
+// --- saved logins (browser/passwords.xro) ---------------------------------------------------
+
+public const PW_EXISTS : u32 = 1;
+public const PW_PRIMARY : u32 = 2;
+public const PW_UNLOCKED : u32 = 4;
+public const PW_LOCKED : u32 = 0;      // pw_check answers
+public const PW_NEW : u32 = 1;
+public const PW_SAVED : u32 = 2;
+public const PW_CHANGED : u32 = 3;
+
+public fn pw_state() -> u32 = data::ldb_pw_state();
+public fn pw_unlock(primary : str) -> bool = data::ldb_pw_unlock(primary, primary.len()) == 1;
+public fn pw_lock() -> unit { data::ldb_pw_lock(); }
+public fn pw_forget() -> unit { data::ldb_pw_forget(); }
+public fn pw_set_primary(old : str, new : str) -> bool = data::ldb_pw_set_primary(old, old.len(), new, new.len()) == 1;
+public fn pw_check(url : str, user : str, password : str) -> u32 =
+    data::ldb_pw_check(url, url.len(), user, user.len(), password, password.len());
+public fn pw_save(url : str, user : str, password : str) -> i64 =
+    data::ldb_pw_save(url, url.len(), user, user.len(), password, password.len());
+public fn pw_update(id : i64, user : str, password : str) -> bool = data::ldb_pw_update(id, user, user.len(), password, password.len()) == 1;
+public fn pw_delete(id : i64) -> unit { data::ldb_pw_delete(id); }
+public fn pw_used(id : i64) -> unit { data::ldb_pw_used(id); }
+public fn pw_count(url : str) -> i64 = data::ldb_pw_count(url, url.len());
+public fn pw_for_site(url : str) -> Rows = rows(data::ldb_pw_for_site(url, url.len()));
+public fn pw_list(query : str) -> Rows = rows(data::ldb_pw_list(query, query.len()));
+// The password itself: use it right away (it is wiped on the next call).
+public fn pw_password(id : i64) -> str = f"{data::ldb_pw_password(id)}";
+public fn pw_generate(len : u32) -> str = f"{data::ldb_pw_generate(len)}";
+public fn pw_reset() -> unit { data::ldb_pw_reset(); }

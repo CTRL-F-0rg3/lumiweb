@@ -26,7 +26,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define LW_ENGINE_ABI_VERSION 1
+#define LW_ENGINE_ABI_VERSION 3
 
 /* ---- lifecycle ------------------------------------------------------------------ */
 
@@ -95,10 +95,13 @@ void lw_view_text(uint32_t view, const uint8_t *text, size_t text_len);
 
 /* ---- painting ------------------------------------------------------------------- */
 
-/* Renders the view if it changed. Returns 1 when new pixels are ready. */
+/* Renders the view if it changed. Returns 1 when new pixels are ready. Call it on
+ * LW_EVENT_FRAME_READY: it only starts the GPU and returns at once. */
 uint32_t lw_view_paint(uint32_t view);
 /* The last painted frame: premultiplied RGBA8, `stride` bytes per row. Valid until
- * the next lw_view_paint / lw_view_resize / lw_view_destroy of this view. */
+ * the next lw_view_pixels / lw_view_resize / lw_view_destroy of this view. Engines
+ * may read the frame back from the GPU here, so call it when about to show it (the
+ * later after lw_view_paint, the less it waits), once per shown frame. */
 uintptr_t lw_view_pixels(uint32_t view);
 uint32_t lw_view_pixels_width(uint32_t view);
 uint32_t lw_view_pixels_height(uint32_t view);
@@ -137,11 +140,76 @@ uint32_t lw_view_can_go_forward(uint32_t view);
 #define LW_EVENT_SCRIPT_RESULT 14    /* value = id from lw_view_eval; text = the result: strings
                                       * as they are, numbers and booleans as text, anything
                                       * else (or an exception) "" — return JSON for structures */
+#define LW_EVENT_PERMISSION_REQUEST 15  /* the page asks for a permission the site has no
+                                      * setting for: text = "<key>\t<domain>" (key as in
+                                      * lw_engine_set_site_setting), value = request id;
+                                      * answer with lw_view_permission_reply */
+#define LW_EVENT_DOWNLOAD_REQUESTED 16  /* a navigation to a file to save, not show:
+                                      * text = its URL (the engine did not navigate) */
+#define LW_EVENT_BLOCKED_COUNT 17    /* value = requests blocked on the current page so far */
+#define LW_EVENT_LOGIN_SUBMITTED 18  /* (ABI 3) the user sent a login form on the view's own
+                                      * origin: text = "<origin>\t<user>\t<password>" (the
+                                      * password may itself hold tabs; split twice). Offer to
+                                      * save it; never log it. */
 
 /* Takes the next event; returns its kind (0 = no more). */
 int32_t lw_event_next(void);
 uint32_t lw_event_view(void);
 const char *lw_event_text(void);
 float lw_event_value(void);
+
+/* ---- per-site settings (appended in ABI 1) ---------------------------------------- */
+
+/* Values. A site without a setting gets the engine's default for that key. */
+#define LW_SITE_DEFAULT 0
+#define LW_SITE_ALLOW   1
+#define LW_SITE_BLOCK   2
+#define LW_SITE_ASK     3      /* permissions: send LW_EVENT_PERMISSION_REQUEST */
+
+/* Sets `key` for `domain` and its subdomains ("" = every site without its own).
+ * Keys: "js", "blocker" (BLOCK = the built-in ad blocker is off for the site),
+ * "canvas" (reading canvas pixels), "clipboard" (navigator.clipboard), "webrtc",
+ * "camera", "microphone", "geolocation", "notifications". Unknown keys are ignored. */
+void lw_engine_set_site_setting(const uint8_t *domain, size_t domain_len,
+                                const uint8_t *key, size_t key_len, int32_t value);
+
+/* Answers LW_EVENT_PERMISSION_REQUEST `request` (allow 1 / deny 0). */
+void lw_view_permission_reply(uint32_t view, uint32_t request, uint32_t allow);
+
+/* Requests blocked on the view's current page. */
+uint32_t lw_view_blocked_count(uint32_t view);
+
+/* ---- site data (appended in ABI 2) -------------------------------------------------- */
+
+/* Kinds of data, as bits. */
+#define LW_DATA_COOKIES 1
+#define LW_DATA_LOCAL   2      /* localStorage */
+#define LW_DATA_SESSION 4      /* sessionStorage */
+
+/* Sites (registrable domains, e.g. "onet.pl") that keep data: one "site\ttypes"
+ * line each, types as LW_DATA_* bits. Valid until the next call. */
+const char *lw_engine_site_data(void);
+
+/* Removes the given kinds of data of a site. */
+void lw_engine_clear_site_data(const uint8_t *site, size_t len, uint32_t types);
+
+/* Cookies of a site (set on the domain or on "www."): one line each,
+ * "name\tdomain\tpath\texpires\tflags\tvalue"; expires = Unix seconds, 0 for
+ * a session cookie; flags 1 = Secure, 2 = HttpOnly; value cut to 80 bytes. */
+const char *lw_engine_cookies(const uint8_t *site, size_t len);
+
+/* Makes every cookie of a site that would outlive `max_seconds` from now expire
+ * then. Returns how many were shortened. */
+uint32_t lw_engine_limit_cookies(const uint8_t *site, size_t len, int64_t max_seconds);
+
+/* ---- password manager (appended in ABI 3) ------------------------------------------ */
+
+/* Fills a saved login into the view's page: the user name into the field before the
+ * first visible password field (or the one marked autocomplete=username), the password
+ * into that field. Runs only if the page is still on the origin it has now. Returns an
+ * eval id as lw_view_eval does (result "ok", "origin" or "none"), 0 if nothing ran.
+ * Saving and encrypting logins is the browser's job (lumicore), not the engine's. */
+uint32_t lw_view_fill_login(uint32_t view, const uint8_t *user, size_t user_len,
+                            const uint8_t *password, size_t password_len);
 
 #endif

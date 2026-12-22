@@ -1,0 +1,428 @@
+// browser::tree — tabs as a tree, and tab groups.
+//
+// A tab opened from another one (a link to a new tab, a popup) is its child; the
+// sidebar draws children indented under their parent and can fold them away.
+// Tabs can also be put in named, coloured groups.
+//
+// The order of `b.tabs` is the order on screen, and two rules keep it simple:
+//   - a tab's descendants come right after it (a subtree is one contiguous run),
+//   - the tabs of a group are next to each other.
+// Every change here keeps both, so drawing is a single pass (`rows`).
+//
+// Tabs refer to each other by id (`Tab.id`, `Tab.parent`, `Tab.group`), never by
+// index: indices change whenever tabs move.
+
+use crate::browser::db;
+use crate::browser::state::Browser;
+use crate::browser::tab::Tab;
+use crate::browser::theme;
+
+public struct Group {
+    public id : u64,
+    public name : str,
+    public color : u32,              // theme::group_color index
+    public collapsed : bool,
+}
+
+// One line of the sidebar.
+public const ROW_TAB : i32 = 0;
+public const ROW_GROUP : i32 = 1;
+
+public struct Row {
+    public kind : i32,
+    public index : usize,            // into b.tabs or b.groups
+    public depth : i32,              // tree level of a tab (0 = top)
+}
+
+// --- looking things up -------------------------------------------------------------------
+
+public fn index_of(b : Browser, id : u64) -> usize? {
+    for i in 0..b.tabs.len() {
+        if b.tabs[i].id == id {
+            return some(i);
+        }
+    }
+    none
+}
+
+public fn group_index(b : Browser, id : u64) -> usize? {
+    for i in 0..b.groups.len() {
+        if b.groups[i].id == id {
+            return some(i);
+        }
+    }
+    none
+}
+
+// Is tab `i` below the tab with `ancestor` in the tree?
+public fn descends_from(b : Browser, i : usize, ancestor : u64) -> bool {
+    let mut parent : u64 = b.tabs[i].parent;
+    let mut steps : usize = 0;
+    while parent != 0 and steps < b.tabs.len() {
+        if parent == ancestor {
+            return true;
+        }
+        let p : usize = index_of(b, parent) ?? return false;
+        parent = b.tabs[p].parent;
+        steps += 1;
+    }
+    false
+}
+
+public fn depth(b : Browser, i : usize) -> i32 {
+    let mut d : i32 = 0;
+    let mut parent : u64 = b.tabs[i].parent;
+    while parent != 0 and d < 64 {
+        let p : usize = index_of(b, parent) ?? return d;
+        d += 1;
+        parent = b.tabs[p].parent;
+    }
+    d
+}
+
+// One past the last tab of `i`'s subtree.
+public fn subtree_end(b : Browser, i : usize) -> usize {
+    let id : u64 = b.tabs[i].id;
+    let mut end : usize = i + 1;
+    while end < b.tabs.len() and descends_from(b, end, id) {
+        end += 1;
+    }
+    end
+}
+
+public fn has_children(b : Browser, i : usize) -> bool = i + 1 < b.tabs.len() and b.tabs[i + 1].parent == b.tabs[i].id;
+
+// How many tabs are in `i`'s subtree below it.
+public fn descendants(b : Browser, i : usize) -> usize = subtree_end(b, i) - i - 1;
+
+// Hidden in the sidebar: an ancestor is folded.
+fn folded_away(b : Browser, i : usize) -> bool {
+    let mut parent : u64 = b.tabs[i].parent;
+    let mut steps : i32 = 0;
+    while parent != 0 and steps < 64 {
+        let p : usize = index_of(b, parent) ?? return false;
+        if b.tabs[p].collapsed {
+            return true;
+        }
+        parent = b.tabs[p].parent;
+        steps += 1;
+    }
+    false
+}
+
+// The lines of the sidebar, top to bottom: group headers and the tabs that show.
+public fn rows(b : Browser) -> [Row] {
+    let mut out : [Row] = [];
+    let mut current_group : u64 = 0;
+    let mut group_folded : bool = false;
+    for i in 0..b.tabs.len() {
+        let g : u64 = b.tabs[i].group;
+        if g != current_group {
+            current_group = g;
+            group_folded = false;
+            if g != 0 {
+                match group_index(b, g) {
+                    some(gi) => {
+                        out.push(Row { kind: ROW_GROUP, index: gi, depth: 0 });
+                        group_folded = b.groups[gi].collapsed;
+                    }
+                    none => {}
+                }
+            }
+        }
+        if group_folded or folded_away(b, i) {
+            continue;
+        }
+        out.push(Row { kind: ROW_TAB, index: i, depth: depth(b, i) });
+    }
+    out
+}
+
+// --- moving tabs ---------------------------------------------------------------------------
+
+// Moves tabs [from, end) so that they start at `to`, an index in the list
+// *without* them. The active tab stays active.
+fn move_block(mut b : Browser, from : usize, end : usize, to : usize) -> unit {
+    let active_id : u64 = b.tabs[b.active].id;
+    let mut rest : [Tab] = [];
+    let mut block : [Tab] = [];
+    for i in 0..b.tabs.len() {
+        if i >= from and i < end {
+            block.push(b.tabs[i]);
+        } else {
+            rest.push(b.tabs[i]);
+        }
+    }
+    let mut out : [Tab] = [];
+    for i in 0..rest.len() {
+        if i == to {
+            for t in block {
+                out.push(t);
+            }
+        }
+        out.push(rest[i]);
+    }
+    if to >= rest.len() {
+        for t in block {
+            out.push(t);
+        }
+    }
+    b.tabs = out;
+    b.active = index_of(b, active_id) ?? 0;
+}
+
+// Adds `t` as the last child of tab `parent` (same group). Returns its index.
+public fn insert_child(mut b : Browser, own t : Tab, parent : usize) -> usize {
+    let mut child : Tab = t;
+    child.parent = b.tabs[parent].id;
+    child.group = b.tabs[parent].group;
+    let at : usize = subtree_end(b, parent);
+    b.tabs.push(child);
+    let last : usize = b.tabs.len() - 1;
+    if at < last {
+        move_block(b, last, last + 1, at);
+    }
+    // A folded parent shows its new child.
+    b.tabs[parent].collapsed = false;
+    at
+}
+
+// Before tab `i` closes: its children move up a level, into its place.
+public fn on_close(mut b : Browser, i : usize) -> unit {
+    let id : u64 = b.tabs[i].id;
+    let parent : u64 = b.tabs[i].parent;
+    for j in 0..b.tabs.len() {
+        if b.tabs[j].parent == id {
+            b.tabs[j].parent = parent;
+        }
+    }
+}
+
+public fn toggle(mut b : Browser, i : usize) -> unit {
+    if has_children(b, i) {
+        b.tabs[i].collapsed = not b.tabs[i].collapsed;
+    }
+}
+
+// Closes tab `i` with all its descendants.
+public fn close_branch(mut b : Browser, i : usize) -> unit {
+    let id : u64 = b.tabs[i].id;
+    let mut ids : [u64] = [id];
+    for j in i + 1..subtree_end(b, i) {
+        ids.push(b.tabs[j].id);
+    }
+    for k in 0..ids.len() {
+        match index_of(b, ids[k]) {
+            some(j) => b.close_tab(j),
+            none => {}
+        }
+    }
+}
+
+// --- groups ----------------------------------------------------------------------------------
+
+fn new_group(mut b : Browser, name : str) -> u64 {
+    let id : u64 = b.new_id();
+    let color : u32 = b.groups.len() as u32 % theme::GROUP_COLORS;
+    b.groups.push(Group { id, name, color, collapsed: false });
+    id
+}
+
+// A name for a new group made from tab `i`: its site.
+public fn suggest_group_name(b : Browser, i : usize) -> str {
+    let d : str = db::domain(b.tabs[i].url);
+    if d.len() > 0 { d } else { "Nowa grupa" }
+}
+
+// Puts tab `i` (with its subtree) in the group with `group_id`, after the
+// group's last tab.
+fn set_group(mut b : Browser, i : usize, group_id : u64) -> unit {
+    let end : usize = subtree_end(b, i);
+    // Leaving its parent's group cuts it from the parent.
+    let parent : u64 = b.tabs[i].parent;
+    let parent_group : u64 = match index_of(b, parent) {
+        some(p) => b.tabs[p].group,
+        none => 0,
+    };
+    if parent != 0 and parent_group != group_id {
+        b.tabs[i].parent = 0;
+    }
+    for j in i..end {
+        b.tabs[j].group = group_id;
+    }
+    // Where the group's other tabs end (in the list without the block).
+    let mut after : usize = 0;
+    let mut found : bool = false;
+    let mut k : usize = 0;
+    for j in 0..b.tabs.len() {
+        if j >= i and j < end {
+            continue;
+        }
+        if b.tabs[j].group == group_id {
+            after = k + 1;
+            found = true;
+        }
+        k += 1;
+    }
+    let target : usize = if found { after } else { b.tabs.len() - (end - i) };
+    move_block(b, i, end, target);
+    prune_groups(b);
+}
+
+public fn new_group_with(mut b : Browser, i : usize, name : str) -> unit {
+    if i >= b.tabs.len() {
+        return;
+    }
+    let id : u64 = new_group(b, if name.len() > 0 { name } else { "Grupa" });
+    set_group(b, i, id);
+}
+
+public fn set_group_at(mut b : Browser, i : usize, group : usize) -> unit {
+    if i < b.tabs.len() and group < b.groups.len() {
+        let id : u64 = b.groups[group].id;
+        set_group(b, i, id);
+    }
+}
+
+public fn remove_from_group(mut b : Browser, i : usize) -> unit {
+    if i < b.tabs.len() and b.tabs[i].group != 0 {
+        set_group(b, i, 0);
+    }
+}
+
+public fn toggle_group(mut b : Browser, g : usize) -> unit {
+    if g < b.groups.len() {
+        b.groups[g].collapsed = not b.groups[g].collapsed;
+    }
+}
+
+public fn rename_group(mut b : Browser, g : usize, name : str) -> unit {
+    if g < b.groups.len() and name.len() > 0 {
+        b.groups[g].name = name;
+    }
+}
+
+public fn set_group_color(mut b : Browser, g : usize, color : u32) -> unit {
+    if g < b.groups.len() {
+        b.groups[g].color = color % theme::GROUP_COLORS;
+    }
+}
+
+// Closes every tab of a group.
+public fn close_group(mut b : Browser, g : usize) -> unit {
+    if g >= b.groups.len() {
+        return;
+    }
+    let id : u64 = b.groups[g].id;
+    let mut ids : [u64] = [];
+    for i in 0..b.tabs.len() {
+        if b.tabs[i].group == id {
+            ids.push(b.tabs[i].id);
+        }
+    }
+    for k in 0..ids.len() {
+        match index_of(b, ids[k]) {
+            some(j) => b.close_tab(j),
+            none => {}
+        }
+    }
+    prune_groups(b);
+}
+
+// Ends a group; its tabs stay, ungrouped, where they are.
+public fn dissolve_group(mut b : Browser, g : usize) -> unit {
+    if g >= b.groups.len() {
+        return;
+    }
+    let id : u64 = b.groups[g].id;
+    for i in 0..b.tabs.len() {
+        if b.tabs[i].group == id {
+            b.tabs[i].group = 0;
+        }
+    }
+    prune_groups(b);
+}
+
+// A new tab at the end of a group.
+public fn new_tab_in_group(mut b : Browser, g : usize) -> unit {
+    if g >= b.groups.len() {
+        return;
+    }
+    let id : u64 = b.groups[g].id;
+    b.open_tab("");
+    let i : usize = b.active;
+    set_group(b, i, id);
+    let gi : usize = group_index(b, id) ?? return;
+    b.groups[gi].collapsed = false;
+}
+
+// Groups that lost all their tabs disappear.
+public fn prune_groups(mut b : Browser) -> unit {
+    let mut kept : [Group] = [];
+    for g in 0..b.groups.len() {
+        let id : u64 = b.groups[g].id;
+        let mut used : bool = false;
+        for i in 0..b.tabs.len() {
+            if b.tabs[i].group == id {
+                used = true;
+            }
+        }
+        if used {
+            kept.push(b.groups[g]);
+        }
+    }
+    b.groups = kept;
+}
+
+// Contextual grouping: ungrouped top-level tabs of the same site, two or more,
+// become a group named after the site (joining one that already has its name).
+public fn group_by_domain(mut b : Browser) -> unit {
+    let mut domains : [str] = [];
+    for i in 0..b.tabs.len() {
+        let t : Tab = b.tabs[i];
+        if t.group != 0 or t.parent != 0 or not t.is_web() {
+            continue;
+        }
+        let d : str = db::domain(t.url);
+        if d.len() == 0 {
+            continue;
+        }
+        let mut seen : bool = false;
+        for k in 0..domains.len() {
+            if domains[k] == d {
+                seen = true;
+            }
+        }
+        if not seen {
+            domains.push(d);
+        }
+    }
+    for k in 0..domains.len() {
+        let d : str = domains[k];
+        let mut ids : [u64] = [];
+        for i in 0..b.tabs.len() {
+            let t : Tab = b.tabs[i];
+            if t.group == 0 and t.parent == 0 and t.is_web() and db::domain(t.url) == d {
+                ids.push(t.id);
+            }
+        }
+        if ids.len() < 2 {
+            continue;
+        }
+        let mut group_id : u64 = 0;
+        for g in 0..b.groups.len() {
+            if b.groups[g].name == d {
+                group_id = b.groups[g].id;
+            }
+        }
+        if group_id == 0 {
+            group_id = new_group(b, d);
+        }
+        for n in 0..ids.len() {
+            match index_of(b, ids[n]) {
+                some(i) => set_group(b, i, group_id),
+                none => {}
+            }
+        }
+    }
+}

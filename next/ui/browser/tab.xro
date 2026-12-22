@@ -11,7 +11,28 @@ use crate::browser::player::Player;
 use crate::browser::web;
 use crate::browser::web::Pixels;
 
+// What a tab shows: a web page, or one of LumiWeb's own screens (browser/screens.xro).
+public const PAGE_WEB : i32 = 0;
+public const PAGE_HISTORY : i32 = 1;
+public const PAGE_DOWNLOADS : i32 = 2;
+public const PAGE_SITES : i32 = 3;
+public const PAGE_NOTES : i32 = 4;
+public const PAGE_SHORTCUTS : i32 = 5;
+public const PAGE_SESSIONS : i32 = 6;
+public const PAGE_COOKIES : i32 = 7;
+public const PAGE_PASSWORDS : i32 = 8;
+public const PAGE_LAST : i32 = 8;        // the highest PAGE_*
+
 public struct Tab {
+    // Stable identity (indices change when tabs move); never 0.
+    public id : u64,
+    // Tree and groups (browser/tree.xro): the tab it was opened from (0 = top
+    // level), its group (0 = none), and whether its children are folded away.
+    public parent : u64,
+    public group : u64,
+    public collapsed : bool,
+    // PAGE_*; for LumiWeb's screens `view` may be 0 (no engine view).
+    public page : i32,
     public view : u32,
     public url : str,
     public title : str,
@@ -34,9 +55,37 @@ public struct Tab {
     public video_probe : u32,         // eval id of the pending player lookup, 0 = none
     public video_probe_at : f64,      // when the last lookup was sent
     public page_editing : bool,       // focus is in a text field of the page
+    public zoom : f32,                // 1.0 = 100 %
+    public blocked : u32,             // requests the blocker stopped on this page
+    public blocked_label : str,       // the same as text for the shield's badge ("" = 0)
+    public logins : i64,              // saved logins of the page's origin (browser/passwords.xro)
+    // History (browser/history.xro): the URL last recorded, and the eval id of the
+    // pending page-text lookup (0 = none).
+    public recorded_url : str,
+    public text_probe : u32,
+    // Reader mode (browser/reader.xro) is on for this tab.
+    public reader : bool,
+    // A permission the page asked for, waiting for the user (0 = none): request
+    // id, setting key ("camera"…) and the asking domain.
+    public permission : u32,
+    public permission_key : str,
+    public permission_domain : str,
+    // Sleeping (browser/power.xro): the engine view is released and only the state
+    // is kept (address, title, icon, scroll position); it wakes when activated.
+    public asleep : bool,
+    public scroll : i64,              // last known scroll position (px), kept in sessions
+    public restore_scroll : i64,      // scroll to this after the next load (0 = no)
+    public sleep_probe : u32,         // eval id of the scroll lookup before sleeping
+    public sleep_asked_at : f64,
+    public last_active : f64,         // when the tab was last shown (window::time)
 }
 
-public fn new(view : u32, width : u32, height : u32) -> Tab = Tab {
+public fn new(id : u64, view : u32, width : u32, height : u32) -> Tab = Tab {
+    id,
+    parent: 0,
+    group: 0,
+    collapsed: false,
+    page: PAGE_WEB,
     view,
     url: "",
     title: "",
@@ -56,11 +105,28 @@ public fn new(view : u32, width : u32, height : u32) -> Tab = Tab {
     video_probe: 0,
     video_probe_at: 0.0,
     page_editing: false,
+    zoom: 1.0,
+    blocked: 0,
+    blocked_label: "",
+    logins: 0,
+    recorded_url: "",
+    text_probe: 0,
+    reader: false,
+    permission: 0,
+    permission_key: "",
+    permission_domain: "",
+    asleep: false,
+    scroll: 0,
+    restore_scroll: 0,
+    sleep_probe: 0,
+    sleep_asked_at: 0.0,
+    last_active: 0.0,
 };
 
 impl Tab {
     // A page with nothing loaded shows the start screen.
-    public fn is_blank(self) -> bool = self.url.len() == 0;
+    public fn is_blank(self) -> bool = self.page == PAGE_WEB and self.url.len() == 0;
+    public fn is_web(self) -> bool = self.page == PAGE_WEB;
 
     // Text for tooltips: the title, else the URL, else "Nowa karta".
     public fn label(self) -> str = if self.title.len() > 0 { self.title } elif self.url.len() > 0 { self.url } else { "Nowa karta" };

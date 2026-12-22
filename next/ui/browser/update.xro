@@ -1,0 +1,93 @@
+// browser::update — LumiWeb updating itself, as the browser sees it.
+//
+// The work is done by next/update.sh (fetch from GitHub, install dependencies,
+// build, switch versions), run in the background by native/lumiupdate. Here:
+// asking GitHub now and then, keeping the state in the Browser, and the tile at
+// the bottom of the sidebar (drawn in draw.xro): it appears when there is
+// something to do, and clicking it does the next step.
+//
+//   available  --click-->  installing  -->  installed  --click-->  restart
+//                               |
+//                               +-->  failed  --click-->  installing again
+
+use import std::env;
+use import updater;
+use import gfx::window;
+use crate::browser::state::Browser;
+
+// Same numbers as `State` in native/lumiupdate/src/lib.rs.
+public const IDLE : u32 = 0;
+public const CHECKING : u32 = 1;
+public const AVAILABLE : u32 = 2;
+public const UP_TO_DATE : u32 = 3;
+public const INSTALLING : u32 = 4;
+public const INSTALLED : u32 = 5;
+public const FAILED : u32 = 6;
+
+// How often GitHub is asked while the browser runs (seconds).
+const CHECK_EVERY : f64 = 21600.0;    // 6 hours
+
+// Once at startup: `wake` is lumigfx's wake callback address.
+public fn init(wake : usize) -> unit { updater::lu_init(wake); }
+
+// Every turn of the main loop: asks GitHub when it is time, and takes the newest
+// state from the updater (cheap when nothing changed).
+public fn tick(mut b : Browser) -> unit {
+    let now : f64 = window::time();
+    if b.update_checked_at < 0.0 or now - b.update_checked_at > CHECK_EVERY {
+        b.update_checked_at = now;
+        if checks_enabled() and b.update_state != INSTALLING and b.update_state != INSTALLED {
+            updater::lu_check();
+        }
+    }
+    let changes : u32 = updater::lu_changes();
+    if changes != b.update_changes {
+        b.update_changes = changes;
+        b.update_state = updater::lu_state();
+        b.update_message = f"{updater::lu_message()}";
+        b.dirty = true;
+    }
+}
+
+// LUMIWEB_NO_UPDATE_CHECK=1 turns the automatic checks off (tests, offline use).
+fn checks_enabled() -> bool {
+    let off : str = env::var("LUMIWEB_NO_UPDATE_CHECK") ?? "";
+    off.len() == 0
+}
+
+// Whether the tile is shown. A failed check (no network…) is not worth a tile;
+// a failed install the user started is.
+public fn visible(state : u32, asked : bool) -> bool {
+    if state == AVAILABLE or state == INSTALLING or state == INSTALLED {
+        return true;
+    }
+    state == FAILED and asked
+}
+
+// The tile was clicked: do the next step.
+public fn click(mut b : Browser) -> unit {
+    if b.update_state == AVAILABLE or b.update_state == FAILED {
+        b.update_asked = true;
+        updater::lu_install();
+    } elif b.update_state == INSTALLED {
+        let url : str = if b.tabs.len() == 0 { "" } else { b.tabs[b.active].url };
+        if updater::lu_restart(url, url.len()) == 1 {
+            b.running = false;        // the new version is starting; quit cleanly
+        }
+    }
+}
+
+// Text for the tile's tooltip.
+public fn label(b : Browser) -> str {
+    let state : u32 = b.update_state;
+    if state == AVAILABLE {
+        return "Dostępna aktualizacja: kliknij, aby zainstalować";
+    }
+    if state == INSTALLING {
+        return if b.update_message.len() > 0 { f"Aktualizacja: {b.update_message}…" } else { "Aktualizacja…" };
+    }
+    if state == INSTALLED {
+        return "Zainstalowano nową wersję: kliknij, aby uruchomić ponownie";
+    }
+    f"Aktualizacja nie wyszła: {b.update_message}. Kliknij, aby spróbować ponownie"
+}

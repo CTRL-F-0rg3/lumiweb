@@ -1,0 +1,407 @@
+// browser::notes — notes pinned to a page, or to one element of it.
+//
+// A note belongs to a URL (without #fragment) and, optionally, a CSS selector of
+// an element, chosen with the picker: `start_pick` puts a crosshair script in
+// the page, the user clicks an element, and `tick` polls the selector it found.
+// Notes with a selector are shown on the page itself (`decorate`): the element
+// is outlined and the note sits above it.
+//
+// The notes button in the address bar opens the panel with the page's notes;
+// lumi://notatki lists and searches all of them.
+
+use import gfx::geom;
+use import gfx::geom::Rect;
+use import gfx::window;
+use crate::browser::actions;
+use crate::browser::db;
+use crate::browser::db::Rows;
+use crate::browser::prompt;
+use crate::browser::state::Browser;
+use crate::browser::strings;
+use crate::browser::tab::Tab;
+use crate::browser::text_field::TextField;
+use crate::browser::theme;
+use crate::browser::ui;
+use crate::browser::web;
+use crate::browser::web::WebEvent;
+
+public struct Item {
+    public id : i64,
+    public url : str,
+    public selector : str,
+    public text : str,
+    public when : str,
+}
+
+public struct Notes {
+    public page : [Item],            // notes of the active tab's page
+    public page_url : str,           // the URL `page` was read for
+    public all : [Item],             // the screen's list
+    public panel_open : bool,
+    public panel_rect : Rect,
+    // The element picker: running, its pending eval, when it last asked, and the
+    // selector waiting for the note's text.
+    public picking : bool,
+    public pick_probe : u32,
+    public pick_polled_at : f64,
+    public pick_selector : str,
+}
+
+public fn new() -> Notes = Notes {
+    page: [], page_url: "", all: [], panel_open: false, panel_rect: geom::rect(0.0, 0.0, 0.0, 0.0),
+    picking: false, pick_probe: 0, pick_polled_at: 0.0, pick_selector: "",
+};
+
+fn read(rows : Rows, with_url : bool) -> [Item] {
+    let mut items : [Item] = [];
+    for r in 0..rows.count {
+        if with_url {
+            // notes_search: 0 id, 1 url, 2 selector, 3 text, 4 updated
+            items.push(Item { id: rows.int(r, 0), url: rows.text(r, 1), selector: rows.text(r, 2), text: rows.text(r, 3),
+                when: db::format_time(rows.int(r, 4)) });
+        } else {
+            // notes_for: 0 id, 1 selector, 2 text, 3 created, 4 updated
+            items.push(Item { id: rows.int(r, 0), url: "", selector: rows.text(r, 1), text: rows.text(r, 2),
+                when: db::format_time(rows.int(r, 4)) });
+        }
+    }
+    rows.free();
+    items
+}
+
+// Re-reads the notes of the active tab's page (`force`: even if it is the same page).
+public fn refresh_page(mut b : Browser, force : bool) -> unit {
+    let url : str = b.tabs[b.active].url;
+    if not force and url == b.notes.page_url {
+        return;
+    }
+    b.notes.page_url = url;
+    if not b.tabs[b.active].is_web() or url.len() == 0 {
+        b.notes.page = [];
+        return;
+    }
+    b.notes.page = read(db::notes_for(url), false);
+}
+
+public fn refresh_all(mut b : Browser) -> unit {
+    let query : str = b.query.text;
+    b.notes.all = read(db::notes_search(query), true);
+    b.dirty = true;
+}
+
+public fn toggle_panel(mut b : Browser) -> unit {
+    if b.notes.panel_open {
+        b.notes.panel_open = false;
+        return;
+    }
+    if not b.tabs[b.active].is_web() or b.tabs[b.active].url.len() == 0 {
+        b.show_toast("Notatki przypina się do stron internetowych.");
+        return;
+    }
+    b.close_overlays();
+    refresh_page(b, true);
+    b.notes.panel_open = true;
+}
+
+// Asks for a new note's text (for `selector`, "" = the whole page).
+public fn ask_new(mut b : Browser, selector : str) -> unit {
+    if not b.tabs[b.active].is_web() or b.tabs[b.active].url.len() == 0 {
+        b.show_toast("Notatki przypina się do stron internetowych.");
+        return;
+    }
+    b.notes.pick_selector = selector;
+    let title : str = if selector.len() > 0 { "Notatka do wybranego elementu" } else { "Notatka do tej strony" };
+    prompt::open(b, title, "Treść notatki", "", actions::NOTE_ADD, 0);
+}
+
+public fn add(mut b : Browser, text : str) -> unit {
+    let body : str = strings::trim(text);
+    if body.len() == 0 {
+        return;
+    }
+    let url : str = b.tabs[b.active].url;
+    let selector : str = b.notes.pick_selector;
+    db::note_add(url, selector, body);
+    b.notes.pick_selector = "";
+    after_change(b);
+    b.show_toast(if selector.len() > 0 { "Notatka przypięta do elementu." } else { "Notatka zapisana." });
+}
+
+public fn ask_edit(mut b : Browser, id : i64) -> unit {
+    let mut text : str = "";
+    for k in 0..b.notes.page.len() {
+        if b.notes.page[k].id == id { text = b.notes.page[k].text; }
+    }
+    for k in 0..b.notes.all.len() {
+        if b.notes.all[k].id == id { text = b.notes.all[k].text; }
+    }
+    prompt::open(b, "Zmień notatkę", "Treść notatki", text, actions::NOTE_EDIT, id);
+}
+
+public fn edit(mut b : Browser, id : i64, text : str) -> unit {
+    let body : str = strings::trim(text);
+    if body.len() == 0 {
+        return;
+    }
+    db::note_update(id, body);
+    after_change(b);
+}
+
+public fn delete(mut b : Browser, id : i64) -> unit {
+    db::note_delete(id);
+    after_change(b);
+}
+
+fn after_change(mut b : Browser) -> unit {
+    refresh_page(b, true);
+    if b.tabs[b.active].page != 0 {
+        refresh_all(b);
+    } else {
+        let i : usize = b.active;
+        decorate(b, i);
+    }
+    b.dirty = true;
+}
+
+public fn open_row(mut b : Browser, row : i64) -> unit {
+    if row >= 0 and (row as usize) < b.notes.all.len() {
+        let url : str = b.notes.all[row as usize].url;
+        b.open_tab(url);
+    }
+}
+
+// --- the element picker ----------------------------------------------------------------------
+
+const PICKER_SCRIPT : str = "(() => {
+  if (window.__lumiPick) return;
+  window.__lumiPicked = '';
+  const box = document.createElement('div');
+  box.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #4a90e2;background:rgba(74,144,226,.15);border-radius:3px';
+  document.documentElement.appendChild(box);
+  const esc = (s) => (window.CSS && CSS.escape) ? CSS.escape(s) : s;
+  const selector = (el) => {
+    const parts = [];
+    while (el && el.nodeType === 1 && el !== document.documentElement) {
+      if (el.id) { parts.unshift('#' + esc(el.id)); break; }
+      let part = el.tagName.toLowerCase();
+      const parent = el.parentElement;
+      if (parent) {
+        const same = Array.from(parent.children).filter(c => c.tagName === el.tagName);
+        if (same.length > 1) part += ':nth-of-type(' + (same.indexOf(el) + 1) + ')';
+      }
+      parts.unshift(part);
+      el = parent;
+    }
+    return parts.join(' > ');
+  };
+  const move = (e) => {
+    const r = e.target.getBoundingClientRect();
+    Object.assign(box.style, {left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px'});
+  };
+  const done = (value) => {
+    window.__lumiPicked = value;
+    document.removeEventListener('mousemove', move, true);
+    document.removeEventListener('click', click, true);
+    document.removeEventListener('keydown', key, true);
+    box.remove();
+    window.__lumiPick = null;
+  };
+  const click = (e) => { e.preventDefault(); e.stopPropagation(); done(selector(e.target)); };
+  const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); done('cancel'); } };
+  document.addEventListener('mousemove', move, true);
+  document.addEventListener('click', click, true);
+  document.addEventListener('keydown', key, true);
+  window.__lumiPick = done;
+})()";
+
+const POLL_SCRIPT : str = "(() => { const v = window.__lumiPicked || ''; window.__lumiPicked = ''; return v; })()";
+const CANCEL_SCRIPT : str = "window.__lumiPick && window.__lumiPick('')";
+
+public fn start_pick(mut b : Browser) -> unit {
+    let t : Tab = b.tabs[b.active];
+    if not t.is_web() or t.url.len() == 0 {
+        b.show_toast("Notatki przypina się do stron internetowych.");
+        return;
+    }
+    b.close_overlays();
+    web::run_script(t.view, PICKER_SCRIPT);
+    web::set_focused(t.view, true);
+    b.notes.picking = true;
+    b.notes.pick_probe = 0;
+    b.show_toast("Kliknij element strony, do którego przypiąć notatkę (Esc anuluje).");
+}
+
+public fn cancel_pick(mut b : Browser) -> unit {
+    if b.notes.picking {
+        web::run_script(b.active_view(), CANCEL_SCRIPT);
+        b.notes.picking = false;
+    }
+}
+
+// Each loop turn while picking: ask the page for the chosen selector.
+public fn tick(mut b : Browser) -> unit {
+    if not b.notes.picking or b.notes.pick_probe != 0 {
+        return;
+    }
+    let now : f64 = window::time();
+    if now - b.notes.pick_polled_at < 0.25 {
+        return;
+    }
+    b.notes.pick_polled_at = now;
+    b.notes.pick_probe = web::eval(b.active_view(), POLL_SCRIPT);
+}
+
+public fn on_result(mut b : Browser, e : WebEvent) -> bool {
+    if b.notes.pick_probe == 0 or e.value as u32 != b.notes.pick_probe {
+        return false;
+    }
+    b.notes.pick_probe = 0;
+    if e.text == "cancel" {
+        b.notes.picking = false;
+    } elif e.text.len() > 0 {
+        b.notes.picking = false;
+        ask_new(b, e.text);
+    }
+    true
+}
+
+// --- notes on the page -------------------------------------------------------------------------
+
+const DECORATE_START : str = "(() => {
+  document.querySelectorAll('[data-lumi-note]').forEach(e => { e.style.outline = e.dataset.lumiOutline || ''; delete e.dataset.lumiNote; });
+  document.querySelectorAll('.__lumi-note').forEach(e => e.remove());
+  const notes = [";
+
+const DECORATE_END : str = "];
+  for (const [s, t] of notes) {
+    let el = null;
+    try { el = document.querySelector(s); } catch (e) {}
+    if (!el) continue;
+    el.dataset.lumiOutline = el.style.outline;
+    el.dataset.lumiNote = '1';
+    el.style.outline = '2px dashed #f0b429';
+    const tag = document.createElement('div');
+    tag.className = '__lumi-note';
+    tag.textContent = t;
+    tag.style.cssText = 'position:absolute;z-index:2147483646;max-width:300px;background:#f0b429;color:#1b1203;font:13px/1.35 sans-serif;padding:6px 9px;border-radius:8px;box-shadow:0 4px 14px rgba(0,0,0,.35);white-space:pre-wrap;pointer-events:none';
+    const r = el.getBoundingClientRect();
+    tag.style.left = (window.scrollX + r.left) + 'px';
+    tag.style.top = Math.max(0, window.scrollY + r.top - 36) + 'px';
+    document.body.appendChild(tag);
+  }
+})()";
+
+// Shows tab `i`'s element notes on its page (and removes stale ones).
+public fn decorate(mut b : Browser, i : usize) -> unit {
+    let t : Tab = b.tabs[i];
+    if not t.is_web() or t.url.len() == 0 {
+        return;
+    }
+    let items : [Item] = if i == b.active { b.notes.page.clone() } else { read(db::notes_for(t.url), false) };
+    let mut list : str = "";
+    let mut any : bool = false;
+    for k in 0..items.len() {
+        let n : Item = items[k];
+        if n.selector.len() > 0 {
+            list = f"{list}['{strings::js_string(n.selector)}', '{strings::js_string(n.text)}'],";
+            any = true;
+        }
+    }
+    // Nothing to show and nothing shown before: leave the page alone.
+    if not any and i != b.active {
+        return;
+    }
+    web::run_script(t.view, f"{DECORATE_START}{list}{DECORATE_END}");
+}
+
+// --- the panel -----------------------------------------------------------------------------------
+
+public fn draw_panel(mut b : Browser, anchor : Rect, width : f32, height : f32) -> unit {
+    if not b.notes.panel_open {
+        return;
+    }
+    let w : f32 = theme::PANEL_WIDTH;
+    let x : f32 = geom::min_f(anchor.right() - w, width - w - 8.0);
+    let mut lines_h : f32 = 0.0;
+    let text_w : f32 = w - 60.0;
+    for k in 0..b.notes.page.len() {
+        let n : Item = b.notes.page[k];
+        let lines : [str] = ui::wrap(b, n.text, theme::FONT_SIZE, text_w);
+        lines_h += 18.0 * (if lines.len() > 4 { 4 as usize } else { lines.len() }) as f32 + (if n.selector.len() > 0 { 34.0 } else { 20.0 });
+    }
+    let h : f32 = geom::min_f(70.0 + geom::max_f(lines_h, 30.0) + 50.0, height - anchor.bottom() - 16.0);
+    let r : Rect = geom::rect(x, anchor.bottom() + 6.0, w, h);
+    b.notes.panel_rect = r;
+    ui::panel(b, r);
+    ui::zone(b, r, actions::SWALLOW, 0);
+    b.canvas.push_clip(r);
+    b.canvas.text(theme::FONT_UI, "Notatki tej strony", r.x + 16.0, r.y + 28.0, theme::FONT_SIZE + 2.0, theme::text());
+    let mut y : f32 = r.y + 44.0;
+    if b.notes.page.len() == 0 {
+        b.canvas.text(theme::FONT_UI, "Brak notatek.", r.x + 16.0, y + 18.0, theme::FONT_SIZE, theme::text_dim());
+        y += 34.0;
+    }
+    for k in 0..b.notes.page.len() {
+        let n : Item = b.notes.page[k];
+        let lines : [str] = ui::wrap(b, n.text, theme::FONT_SIZE, text_w);
+        let shown : usize = if lines.len() > 4 { 4 } else { lines.len() };
+        let row_h : f32 = 18.0 * shown as f32 + (if n.selector.len() > 0 { 34.0 } else { 20.0 });
+        let row : Rect = geom::rect(r.x + 8.0, y, w - 16.0, row_h);
+        ui::row(b, row, actions::NOTE_EDIT, n.id, 0);
+        let mut ly : f32 = y + 18.0;
+        for l in 0..shown {
+            let line : str = if l == 3 and lines.len() > 4 { f"{lines[l]}…" } else { lines[l] };
+            b.canvas.text(theme::FONT_UI, line, row.x + 10.0, ly, theme::FONT_SIZE, theme::text());
+            ly += 18.0;
+        }
+        if n.selector.len() > 0 {
+            ui::label(b, geom::rect(row.x + 10.0, ly - 10.0, text_w, 16.0), f"element: {n.selector}", theme::SMALL_FONT_SIZE - 1.0, theme::warning());
+        }
+        ui::close_button(b, geom::rect(row.right() - 28.0, y + 4.0, 22.0, 22.0), actions::NOTE_DELETE, n.id);
+        y += row_h + 4.0;
+    }
+    let add_w : f32 = ui::button_width(b, "Dodaj notatkę");
+    let pick_w : f32 = ui::button_width(b, "Przypnij do elementu");
+    let by : f32 = geom::min_f(y + 8.0, r.bottom() - 40.0);
+    ui::button(b, geom::rect(r.x + 16.0, by, add_w, 28.0), "Dodaj notatkę", actions::NOTE_ADD, 0, true);
+    ui::button(b, geom::rect(r.x + 24.0 + add_w, by, pick_w, 28.0), "Przypnij do elementu", actions::NOTE_PICK, 0, false);
+    b.canvas.pop_clip();
+}
+
+// --- the screen (lumi://notatki) ---------------------------------------------------------------
+
+public fn draw(mut b : Browser, column : Rect, top : f32) -> f32 {
+    let x : f32 = column.x;
+    let w : f32 = column.w;
+    let mut y : f32 = top + 22.0;
+    ui::heading(b, x, y, "Notatki");
+    y += 18.0;
+    let field : TextField = b.query;
+    ui::text_input(b, geom::rect(x, y, w, 34.0), field, "Szukaj w notatkach i adresach…", actions::FOCUS_QUERY, 0);
+    y += 48.0;
+    let count : usize = b.notes.all.len();
+    if count == 0 {
+        b.canvas.text(theme::FONT_UI, "Brak notatek. Dodaje się je z menu strony (prawy przycisk) albo przyciskiem notatki w pasku adresu.",
+            x, y + 10.0, theme::FONT_SIZE, theme::text_dim());
+        return y + 30.0;
+    }
+    let visible : Rect = b.content_rect();
+    for k in 0..count {
+        let n : Item = b.notes.all[k];
+        let h : f32 = if n.selector.len() > 0 { 76.0 } else { 60.0 };
+        if y + h >= visible.y and y <= visible.bottom() {
+            let r : Rect = geom::rect(x - 10.0, y, w + 20.0, h - 6.0);
+            ui::row(b, r, actions::NOTE_OPEN, k as i64, 0);
+            ui::label(b, geom::rect(x, y + 4.0, w - 50.0, 20.0), n.text, theme::FONT_SIZE, theme::text());
+            ui::label(b, geom::rect(x, y + 24.0, w - 50.0, 18.0), f"{n.url}", theme::SMALL_FONT_SIZE, theme::accent());
+            let meta_y : f32 = if n.selector.len() > 0 { y + 58.0 } else { y + 42.0 };
+            if n.selector.len() > 0 {
+                ui::label(b, geom::rect(x, y + 42.0, w - 50.0, 16.0), f"element: {n.selector}", theme::SMALL_FONT_SIZE - 1.0, theme::warning());
+            }
+            b.canvas.text(theme::FONT_UI, n.when, x, meta_y + 10.0, theme::SMALL_FONT_SIZE - 1.0, theme::text_dim());
+            ui::close_button(b, geom::rect(r.right() - 32.0, y + 10.0, 22.0, 22.0), actions::NOTE_DELETE, n.id);
+        }
+        y += h;
+    }
+    y
+}

@@ -1,0 +1,285 @@
+// browser::ui — the small widget kit LumiWeb's own panels and screens are made of.
+//
+// Immediate mode: drawing code calls `button(b, rect, …)` and the like every frame.
+// Each widget draws itself and registers a *zone*: its rectangle with an action
+// (browser/actions.xro) and an argument. Input then works on the zones of the last
+// frame: `find` tells what is under the mouse, a click runs the zone's action.
+// Nothing needs callbacks, and what is clickable is exactly what is drawn.
+//
+// The zone under the mouse is remembered as (action, arg), not as an index, so a
+// widget knows it is hovered (`is_hot`) even though the list is rebuilt each frame.
+//
+// Later zones are on top: overlays (menus, dialogs) are drawn, and register, last.
+
+use import gfx::color;
+use import gfx::color::Color;
+use import gfx::geom;
+use import gfx::geom::Rect;
+use crate::browser::state::Browser;
+use crate::browser::text_field;
+use crate::browser::text_field::TextField;
+use crate::browser::theme;
+
+public struct Zone {
+    public rect : Rect,
+    public action : i32,
+    public arg : i64,
+    // A context menu for a right click (menu.xro MENU_*), 0 = none.
+    public menu : i32,
+}
+
+// Called at the start of every frame.
+public fn begin(mut b : Browser) -> unit {
+    b.zones = [];
+}
+
+public fn zone(mut b : Browser, r : Rect, action : i32, arg : i64) -> unit {
+    b.zones.push(Zone { rect: r, action, arg, menu: 0 });
+}
+
+public fn zone_with_menu(mut b : Browser, r : Rect, action : i32, arg : i64, menu : i32) -> unit {
+    b.zones.push(Zone { rect: r, action, arg, menu });
+}
+
+// The topmost zone at a point, if any.
+public fn find(b : Browser, x : f32, y : f32) -> usize? {
+    let mut i : usize = b.zones.len();
+    while i > 0 {
+        i -= 1;
+        if b.zones[i].rect.contains(x, y) {
+            return some(i);
+        }
+    }
+    none
+}
+
+// The topmost zone with `action` at a point (e.g. the scrollable area under the wheel).
+public fn find_action(b : Browser, x : f32, y : f32, action : i32) -> usize? {
+    let mut i : usize = b.zones.len();
+    while i > 0 {
+        i -= 1;
+        if b.zones[i].action == action and b.zones[i].rect.contains(x, y) {
+            return some(i);
+        }
+    }
+    none
+}
+
+public fn is_hot(b : Browser, action : i32, arg : i64) -> bool = b.hot_action == action and b.hot_arg == arg;
+
+// --- text ------------------------------------------------------------------------------
+
+// `text` cut to fit `width`, with "…" when shortened.
+public fn ellipsize(b : Browser, text : str, size : f32, width : f32) -> str {
+    if b.canvas.measure(theme::FONT_UI, text, size) <= width {
+        return text;
+    }
+    let ellipsis : f32 = b.canvas.measure(theme::FONT_UI, "…", size);
+    let n : usize = b.canvas.fit(theme::FONT_UI, text, size, geom::max_f(width - ellipsis, 0.0));
+    f"{text[0..n]}…"
+}
+
+// Draws one line of text vertically centred in `r`, cut to its width.
+public fn label(mut b : Browser, r : Rect, text : str, size : f32, c : Color) -> unit {
+    let shown : str = ellipsize(b, text, size, r.w);
+    let base : f32 = b.canvas.baseline(theme::FONT_UI, r.center_y(), size);
+    b.canvas.text(theme::FONT_UI, shown, r.x, base, size, c);
+}
+
+// The same, centred horizontally too.
+public fn label_centered(mut b : Browser, r : Rect, text : str, size : f32, c : Color) -> unit {
+    let shown : str = ellipsize(b, text, size, r.w);
+    let w : f32 = b.canvas.measure(theme::FONT_UI, shown, size);
+    let base : f32 = b.canvas.baseline(theme::FONT_UI, r.center_y(), size);
+    b.canvas.text(theme::FONT_UI, shown, r.center_x() - w / 2.0, base, size, c);
+}
+
+// Breaks `text` into lines no wider than `width` (at spaces; very long words are cut).
+public fn wrap(b : Browser, text : str, size : f32, width : f32) -> [str] {
+    let mut lines : [str] = [];
+    let mut start : usize = 0;
+    let n : usize = text.len();
+    while start < n {
+        // Skip leading spaces of a line.
+        while start < n and text[start] == ' ' as u8 {
+            start += 1;
+        }
+        if start >= n {
+            break;
+        }
+        let rest : str = text[start..n];
+        let fit : usize = b.canvas.fit(theme::FONT_UI, rest, size, width);
+        if fit >= rest.len() {
+            lines.push(rest);
+            break;
+        }
+        // Back up to the last space inside what fits.
+        let mut cut : usize = fit;
+        while cut > 0 and rest[cut] != ' ' as u8 {
+            cut -= 1;
+        }
+        if cut == 0 {
+            cut = if fit > 0 { fit } else { 1 };
+            while cut < rest.len() and (rest[cut] & 0xc0) == 0x80 {
+                cut += 1;
+            }
+        }
+        lines.push(rest[0..cut]);
+        start += cut;
+    }
+    lines
+}
+
+// Width of a text, for laying out rows of widgets.
+public fn text_width(b : Browser, text : str, size : f32) -> f32 = b.canvas.measure(theme::FONT_UI, text, size);
+
+// --- widgets ---------------------------------------------------------------------------
+
+// A text button; `primary` is filled with the accent colour.
+public fn button(mut b : Browser, r : Rect, text : str, action : i32, arg : i64, primary : bool) -> unit {
+    let hot : bool = is_hot(b, action, arg);
+    let bg : Color = if primary { if hot { color::mix(theme::accent(), color::white(), 0.15) } else { theme::accent() } }
+        elif hot { theme::surface_active() } else { theme::surface_hover() };
+    b.canvas.fill(r, theme::BUTTON_RADIUS, bg);
+    label_centered(b, r.inset(6.0), text, theme::SMALL_FONT_SIZE + 1.0, theme::text());
+    zone(b, r, action, arg);
+}
+
+// Width a button needs for `text`.
+public fn button_width(b : Browser, text : str) -> f32 = text_width(b, text, theme::SMALL_FONT_SIZE + 1.0) + 24.0;
+
+// A pill that is on or off (filters, choices).
+public fn chip(mut b : Browser, r : Rect, text : str, selected : bool, action : i32, arg : i64) -> unit {
+    let hot : bool = is_hot(b, action, arg);
+    if selected {
+        b.canvas.fill(r, r.h / 2.0, color::faded(theme::accent(), 0.85));
+    } else {
+        b.canvas.fill_bordered(r, r.h / 2.0, if hot { theme::surface_hover() } else { color::transparent() }, 1.0, theme::border());
+    }
+    label_centered(b, r.inset(8.0), text, theme::SMALL_FONT_SIZE, if selected { theme::text() } else { theme::text_dim() });
+    zone(b, r, action, arg);
+}
+
+public fn chip_width(b : Browser, text : str) -> f32 = text_width(b, text, theme::SMALL_FONT_SIZE) + 22.0;
+
+// A row of a list: hover highlight and a zone; the caller draws the content.
+public fn row(mut b : Browser, r : Rect, action : i32, arg : i64, menu : i32) -> bool {
+    let hot : bool = is_hot(b, action, arg);
+    if hot {
+        b.canvas.fill(r, 8.0, theme::row_hover());
+    }
+    zone_with_menu(b, r, action, arg, menu);
+    hot
+}
+
+// A small round "×" for removing things.
+public fn close_button(mut b : Browser, r : Rect, action : i32, arg : i64) -> unit {
+    let hot : bool = is_hot(b, action, arg);
+    if hot {
+        b.canvas.circle(r.center_x(), r.center_y(), r.w / 2.0, theme::surface_active());
+    }
+    let c : Rect = r.centered(7.0, 7.0);
+    let col : Color = if hot { theme::text() } else { theme::text_dim() };
+    b.canvas.line(c.x, c.y, c.right(), c.bottom(), 1.4, col);
+    b.canvas.line(c.right(), c.y, c.x, c.bottom(), 1.4, col);
+    zone(b, r, action, arg);
+}
+
+// A one-line text field (search boxes, dialogs). Clicking it runs `action`
+// (which focuses the field).
+public fn text_input(mut b : Browser, r : Rect, field : TextField, placeholder : str, action : i32, arg : i64) -> unit {
+    let focused : bool = field.focused;
+    if focused {
+        b.canvas.fill_bordered(r, theme::URLBAR_RADIUS, theme::field_focus(), 1.5, theme::accent());
+    } else {
+        b.canvas.fill_bordered(r, theme::URLBAR_RADIUS, theme::field_focus(), 1.0, theme::field_border());
+    }
+    let size : f32 = theme::FONT_SIZE;
+    let x : f32 = r.x + 10.0;
+    let base : f32 = b.canvas.baseline(theme::FONT_UI, r.center_y(), size);
+    b.canvas.push_clip(geom::rect(r.x + 6.0, r.y, r.w - 12.0, r.h));
+    let value : str = field.text;
+    if value.len() == 0 and not focused {
+        b.canvas.text(theme::FONT_UI, placeholder, x, base, size, theme::text_dim());
+    } elif field.secret {
+        secret_text(b, r, x, field);
+    } else {
+        if focused and field.has_selection() {
+            let sx : f32 = x + b.canvas.measure(theme::FONT_UI, value[0..field.selection_start()], size);
+            let ex : f32 = x + b.canvas.measure(theme::FONT_UI, value[0..field.selection_end()], size);
+            b.canvas.fill(geom::rect(sx, r.center_y() - 9.0, ex - sx, 18.0), 3.0, theme::selection());
+        }
+        b.canvas.text(theme::FONT_UI, value, x, base, size, theme::text());
+        if focused {
+            let cx : f32 = x + b.canvas.measure(theme::FONT_UI, value[0..field.cursor], size);
+            b.canvas.fill(geom::rect(cx, r.center_y() - 8.0, 1.5, 16.0), 0.75, theme::accent());
+        }
+    }
+    b.canvas.pop_clip();
+    zone(b, r, action, arg);
+}
+
+// A password field's content: one dot per character, selection and cursor.
+const SECRET_STEP : f32 = 9.0;
+fn secret_text(mut b : Browser, r : Rect, x : f32, field : TextField) -> unit {
+    let value : str = field.text;
+    let cy : f32 = r.center_y();
+    if field.focused and field.has_selection() {
+        let sx : f32 = x + text_field::chars_before(value, field.selection_start()) as f32 * SECRET_STEP;
+        let ex : f32 = x + text_field::chars_before(value, field.selection_end()) as f32 * SECRET_STEP;
+        b.canvas.fill(geom::rect(sx, cy - 9.0, ex - sx, 18.0), 3.0, theme::selection());
+    }
+    let n : usize = text_field::chars_before(value, value.len());
+    for i in 0..n {
+        b.canvas.circle(x + (i as f32 + 0.5) * SECRET_STEP, cy, 3.0, theme::text());
+    }
+    if field.focused {
+        let cx : f32 = x + text_field::chars_before(value, field.cursor) as f32 * SECRET_STEP;
+        b.canvas.fill(geom::rect(cx, cy - 8.0, 1.5, 16.0), 0.75, theme::accent());
+    }
+}
+
+// A segmented choice: `labels` side by side, `selected` highlighted. Segment i
+// runs `action` with `arg_base + i`.
+public fn segments(mut b : Browser, r : Rect, labels : [str], selected : usize, action : i32, arg_base : i64) -> unit {
+    b.canvas.fill_bordered(r, 8.0, theme::surface(), 1.0, theme::border());
+    let n : usize = labels.len();
+    if n == 0 {
+        return;
+    }
+    let w : f32 = r.w / n as f32;
+    for i in 0..n {
+        let seg : Rect = geom::rect(r.x + w * i as f32, r.y, w, r.h).inset(2.0);
+        let arg : i64 = arg_base + i as i64;
+        if i == selected {
+            b.canvas.fill(seg, 6.0, color::faded(theme::accent(), 0.85));
+        } elif is_hot(b, action, arg) {
+            b.canvas.fill(seg, 6.0, theme::surface_hover());
+        }
+        label_centered(b, seg.inset(4.0), labels[i], theme::SMALL_FONT_SIZE, if i == selected { theme::text() } else { theme::text_dim() });
+        zone(b, seg, action, arg);
+    }
+}
+
+// A floating surface (menus, popovers, dialogs).
+public fn panel(mut b : Browser, r : Rect) -> unit {
+    b.canvas.shadow(r.offset(0.0, 6.0), 12.0, 18.0, theme::shadow());
+    b.canvas.fill_bordered(r, 12.0, theme::panel(), 1.0, theme::border());
+}
+
+// A thin vertical scrollbar for `content_h` of content shown in `view` at `scroll`.
+public fn scrollbar(mut b : Browser, view : Rect, content_h : f32, scroll : f32) -> unit {
+    if content_h <= view.h + 1.0 {
+        return;
+    }
+    let track_h : f32 = view.h - 8.0;
+    let thumb_h : f32 = geom::max_f(track_h * view.h / content_h, 24.0);
+    let max_scroll : f32 = content_h - view.h;
+    let y : f32 = view.y + 4.0 + (track_h - thumb_h) * geom::clamp_f(scroll / max_scroll, 0.0, 1.0);
+    b.canvas.fill(geom::rect(view.right() - 6.0, y, 3.0, thumb_h), 1.5, theme::icon_disabled());
+}
+
+// A section heading on LumiWeb's screens.
+public fn heading(mut b : Browser, x : f32, y : f32, text : str) -> unit {
+    b.canvas.text(theme::FONT_UI, text, x, y, theme::TITLE_FONT_SIZE, theme::text());
+}

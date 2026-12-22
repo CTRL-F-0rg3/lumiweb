@@ -1,15 +1,40 @@
 // browser::input — what window events and engine events do to the browser.
+//
+// Under the mouse, in this order: a window edge (resize), the window buttons,
+// the ui zones of the last frame (browser/ui.xro: sidebar, panels, menus,
+// screens…), then the rest of the layout (toolbar, page). A click on a zone runs
+// its command (browser/actions.xro); a right click opens its menu.
 
 use import gfx::window;
 use import gfx::window::Event;
+use crate::browser::actions;
 use crate::browser::address;
+use crate::browser::downloads;
+use crate::browser::history;
+use crate::browser::keys;
 use crate::browser::layout::Hit;
 use crate::browser::layout::Layout;
+use crate::browser::menu;
+use crate::browser::notes;
+use crate::browser::passwords;
+use crate::browser::power;
+use crate::browser::prompt;
+use crate::browser::reader;
+use crate::browser::screens;
+use crate::browser::sidebar;
+use crate::browser::sites;
+use crate::browser::smooth;
 use crate::browser::state::Browser;
+use crate::browser::tab::Tab;
 use crate::browser::text_field;
+use crate::browser::ui;
+use crate::browser::ui::Zone;
 use crate::browser::video;
 use crate::browser::web;
 use crate::browser::web::WebEvent;
+
+// Keyboard scrolling of the reader and of LumiWeb's screens (logical px).
+const KEY_SCROLL : f32 = 60.0;
 
 // --- window events -------------------------------------------------------------------
 
@@ -26,70 +51,101 @@ public fn window_event(mut b : Browser, e : Event) -> unit {
         mouse_move(b, e);
     } elif kind == window::MOUSE_LEAVE {
         b.hovered = Hit::Nothing;
+        b.hot_action = actions::NONE;
+        sidebar::mouse_moved(b, -1.0, -1.0);
         web::mouse_leave(b.active_view());
         b.dirty = true;
     } elif kind == window::MOUSE_DOWN {
         mouse_down(b, e);
     } elif kind == window::MOUSE_UP {
-        if video::mouse_up(b, e.x, e.y) {
-            // the film had this press
-        } elif b.pressed_on_page or b.mouse_on_page() {
-            page_mouse_button(b, e, false);
-        }
-        b.pressed_on_page = false;
+        mouse_up(b, e);
     } elif kind == window::WHEEL {
-        if b.mouse_on_page() {
-            let lay : Layout = b.layout();
-            let s : f32 = b.window.scale();
-            web::wheel(b.active_view(), e.dx * s, e.dy * s, (e.x - lay.content.x) * s, (e.y - lay.content.y) * s);
-        }
+        wheel(b, e);
     } elif kind == window::KEY_DOWN or kind == window::KEY_UP {
         key(b, e);
     } elif kind == window::TEXT {
-        if b.address.focused {
-            b.address.handle(e);
-            b.dirty = true;
-        } elif not video::text(b, e.text) {
-            web::text(b.active_view(), e.text);
+        text(b, e);
+    }
+}
+
+// What is under a point; sets the hot zone as a side effect.
+fn hit_test(mut b : Browser, x : f32, y : f32) -> Hit {
+    let lay : Layout = b.layout();
+    let base : Hit = lay.hit(x, y, b.window.is_maximized());
+    let chrome : bool = match base {
+        Hit::Resize(_) => true,
+        Hit::Close => true,
+        Hit::Minimize => true,
+        Hit::Maximize => true,
+        _ => false,
+    };
+    if not chrome {
+        match ui::find(b, x, y) {
+            some(z) => {
+                let zone : Zone = b.zones[z];
+                b.hot_action = zone.action;
+                b.hot_arg = zone.arg;
+                return Hit::Zone;
+            }
+            none => {}
         }
     }
+    b.hot_action = actions::NONE;
+    b.hot_arg = 0;
+    base
 }
 
 fn mouse_move(mut b : Browser, e : Event) -> unit {
     b.mouse_x = e.x;
     b.mouse_y = e.y;
-    let lay : Layout = b.layout();
-    let hit : Hit = lay.hit(e.x, e.y, b.window.is_maximized());
-    if hit != b.hovered {
-        if b.hovered == Hit::Content {
+    let old_action : i32 = b.hot_action;
+    let old_arg : i64 = b.hot_arg;
+    let was_on_page : bool = b.mouse_on_page();
+    let hit : Hit = hit_test(b, e.x, e.y);
+    sidebar::mouse_moved(b, e.x, e.y);
+    if hit != b.hovered or b.hot_action != old_action or b.hot_arg != old_arg {
+        b.hovered = hit;
+        if was_on_page and not b.mouse_on_page() {
             web::mouse_leave(b.active_view());
             b.status = "";
         }
-        b.hovered = hit;
-        b.window.set_cursor(cursor_for(hit));
+        b.window.set_cursor(cursor_for(b, hit));
         b.dirty = true;
     }
-    for i in 0..b.tabs.len() {
-        let over : bool = hit == Hit::Tab(i) or hit == Hit::TabClose(i);
-        b.tabs[i].hover.set(if over { 1.0 } else { 0.0 });
-    }
-    if (hit == Hit::Content or b.video_drag != video::DRAG_NONE) and video::mouse_move(b, e.x, e.y) {
+    if b.keys.tracking {
+        keys::gesture_move(b, e.x, e.y);
         return;
     }
-    if hit == Hit::Content or b.pressed_on_page {
+    if (b.mouse_on_page() or b.video_drag != video::DRAG_NONE) and video::mouse_move(b, e.x, e.y) {
+        return;
+    }
+    if b.mouse_on_page() or b.pressed_on_page {
+        let lay : Layout = b.layout();
         let s : f32 = b.window.scale();
         web::mouse_move(b.active_view(), (e.x - lay.content.x) * s, (e.y - lay.content.y) * s);
     }
 }
 
-fn cursor_for(hit : Hit) -> i32 = match hit {
-    Hit::Address => window::CURSOR_TEXT,
-    Hit::Resize(edge) => resize_cursor(edge),
-    Hit::Content => window::CURSOR_DEFAULT,      // the page sets its own (CURSOR_CHANGED)
-    Hit::Drag => window::CURSOR_DEFAULT,
-    Hit::Nothing => window::CURSOR_DEFAULT,
-    _ => window::CURSOR_POINTER,
-};
+fn cursor_for(b : Browser, hit : Hit) -> i32 {
+    if hit == Hit::Zone {
+        let a : i32 = b.hot_action;
+        if a == actions::FOCUS_QUERY or a == actions::FOCUS_PROMPT {
+            return window::CURSOR_TEXT;
+        }
+        if a == actions::SWALLOW or a == actions::SIDEBAR_SCROLL or a == actions::SCREEN_SCROLL or a == actions::PANEL_SCROLL {
+            return window::CURSOR_DEFAULT;
+        }
+        return window::CURSOR_POINTER;
+    }
+    match hit {
+        Hit::Address => window::CURSOR_TEXT,
+        Hit::Resize(edge) => resize_cursor(edge),
+        Hit::Content => window::CURSOR_DEFAULT,      // the page sets its own (CURSOR_CHANGED)
+        Hit::Drag => window::CURSOR_DEFAULT,
+        Hit::Nothing => window::CURSOR_DEFAULT,
+        _ => window::CURSOR_POINTER,
+    }
+}
 
 fn resize_cursor(edge : i32) -> i32 {
     if edge == window::EDGE_N or edge == window::EDGE_S {
@@ -105,9 +161,7 @@ fn resize_cursor(edge : i32) -> i32 {
 }
 
 fn mouse_down(mut b : Browser, e : Event) -> unit {
-    let hit : Hit = b.hovered;
-    let left : bool = e.button == window::BUTTON_LEFT;
-
+    b.dirty = true;
     // Mouse back/forward buttons work anywhere.
     if e.button == window::BUTTON_BACK {
         b.go_back();
@@ -117,47 +171,129 @@ fn mouse_down(mut b : Browser, e : Event) -> unit {
         b.go_forward();
         return;
     }
+    let hit : Hit = hit_test(b, e.x, e.y);
+    b.hovered = hit;
+    let left : bool = e.button == window::BUTTON_LEFT;
+    let action : i32 = if hit == Hit::Zone { b.hot_action } else { actions::NONE };
+    let arg : i64 = b.hot_arg;
+
+    // A dialog takes every click (its dimmed backdrop is a zone over everything).
+    if b.prompt.open {
+        if left and hit == Hit::Zone {
+            actions::run(b, action, arg);
+        }
+        return;
+    }
+    // An open menu: a click on an item runs it; anywhere else just closes the menu.
+    if b.menu.open {
+        let inside : bool = b.menu.rect.contains(e.x, e.y);
+        menu::close(b);
+        if inside and left and action != actions::SWALLOW {
+            actions::run(b, action, arg);
+        }
+        return;
+    }
+    // Popover panels close on a click outside them (not on the button that toggles them).
+    if b.sites.panel_open and not b.sites.panel_rect.contains(e.x, e.y) and action != actions::SITE_PANEL {
+        b.sites.panel_open = false;
+    }
+    if b.notes.panel_open and not b.notes.panel_rect.contains(e.x, e.y) and action != actions::NOTES_PANEL {
+        b.notes.panel_open = false;
+    }
     if hit != Hit::Address and b.address.focused {
         b.address.blur();
         let url : str = b.tabs[b.active].url;
         b.address.set_text(address::display(url));
-        b.dirty = true;
+    }
+    if action != actions::FOCUS_QUERY and b.query.focused {
+        b.query.blur();
     }
 
-    if hit == Hit::Content and video::mouse_down(b, e) {
+    if hit == Hit::Zone {
+        zone_click(b, e, action, arg);
         return;
     }
-
-    match hit {
-        Hit::Content => {
-            b.pressed_on_page = true;
-            web::set_focused(b.active_view(), true);
-            page_mouse_button(b, e, true);
-        }
-        Hit::Tab(i) => {
-            if e.button == window::BUTTON_MIDDLE {
-                b.close_tab(i);
-            } elif left {
-                b.activate(i);
-            }
-        }
-        Hit::TabClose(i) => if left { b.close_tab(i); },
-        Hit::NewTab => if left { b.open_tab(""); },
-        Hit::Back => if left { b.go_back(); },
-        Hit::Forward => if left { b.go_forward(); },
-        Hit::Reload => if left { b.reload(); },
-        Hit::Address => if left and not b.address.focused { b.focus_address(); },
-        Hit::Close => if left { b.running = false; },
-        Hit::Minimize => if left { b.window.minimize(); },
-        Hit::Maximize => if left { b.window.toggle_maximize(); },
-        Hit::Settings => {
-            // TODO(ui): settings panel; the old lumiweb-settings binary can be launched meanwhile.
-        }
-        Hit::Resize(edge) => if left { b.window.drag_resize(edge); },
-        Hit::Drag => if left { b.window.drag(); },
-        Hit::Nothing => {}
+    if hit == Hit::Content {
+        page_down(b, e);
+        return;
     }
-    b.dirty = true;
+    if not left {
+        return;
+    }
+    match hit {
+        Hit::Back => b.go_back(),
+        Hit::Forward => b.go_forward(),
+        Hit::Reload => b.reload(),
+        Hit::Address => if not b.address.focused { b.focus_address(); },
+        Hit::Close => b.running = false,
+        Hit::Minimize => b.window.minimize(),
+        Hit::Maximize => b.window.toggle_maximize(),
+        Hit::Resize(edge) => b.window.drag_resize(edge),
+        Hit::Drag => b.window.drag(),
+        _ => {}
+    }
+}
+
+fn zone_click(mut b : Browser, e : Event, action : i32, arg : i64) -> unit {
+    if e.button == window::BUTTON_RIGHT {
+        let z : usize = ui::find(b, e.x, e.y) ?? return;
+        let kind : i32 = b.zones[z].menu;
+        let menu_arg : i64 = b.zones[z].arg;
+        if kind != menu::MENU_NONE {
+            menu::open_for(b, kind, menu_arg);
+        }
+        return;
+    }
+    if e.button == window::BUTTON_MIDDLE {
+        // Middle click closes a tab, opens a history row in a new tab.
+        if action == actions::ACTIVATE_TAB {
+            actions::run(b, actions::CLOSE_TAB, arg);
+        } elif action == actions::HISTORY_OPEN {
+            actions::run(b, actions::HISTORY_OPEN_NEW_TAB, arg);
+        }
+        return;
+    }
+    if e.button != window::BUTTON_LEFT {
+        return;
+    }
+    // The empty part of the sidebar moves the window, like the rest of the chrome.
+    if action == actions::SWALLOW and e.x < sidebar::width(b) {
+        b.window.drag();
+        return;
+    }
+    actions::run(b, action, arg);
+}
+
+// A press on the web page: film controls, a gesture, or the page itself.
+fn page_down(mut b : Browser, e : Event) -> unit {
+    if not b.mouse_on_page() {
+        return;
+    }
+    if video::mouse_down(b, e) {
+        return;
+    }
+    if e.button == window::BUTTON_RIGHT and not e.shift() and not b.notes.picking {
+        keys::gesture_start(b, e.x, e.y);
+        return;
+    }
+    b.pressed_on_page = true;
+    web::set_focused(b.active_view(), true);
+    page_mouse_button(b, e, true);
+}
+
+fn mouse_up(mut b : Browser, e : Event) -> unit {
+    if e.button == window::BUTTON_RIGHT and b.keys.tracking {
+        b.mouse_x = e.x;
+        b.mouse_y = e.y;
+        keys::gesture_end(b);
+        return;
+    }
+    if video::mouse_up(b, e.x, e.y) {
+        // the film had this press
+    } elif b.pressed_on_page or b.mouse_on_page() {
+        page_mouse_button(b, e, false);
+    }
+    b.pressed_on_page = false;
 }
 
 fn page_mouse_button(mut b : Browser, e : Event, pressed : bool) -> unit {
@@ -166,9 +302,57 @@ fn page_mouse_button(mut b : Browser, e : Event, pressed : bool) -> unit {
     web::mouse_button(b.active_view(), e.button, pressed, (e.x - lay.content.x) * s, (e.y - lay.content.y) * s);
 }
 
-// Browser shortcuts first; then the address bar if focused; otherwise the page.
+fn wheel(mut b : Browser, e : Event) -> unit {
+    if b.prompt.open or b.menu.open {
+        return;
+    }
+    // Mouse wheels scroll smoothly (browser/smooth.xro), touchpads directly.
+    let lines : bool = e.wheel_in_lines();
+    match ui::find_action(b, e.x, e.y, actions::SIDEBAR_SCROLL) {
+        some(_) => {
+            smooth::wheel(b, smooth::TARGET_SIDEBAR, 0.0, e.dy, lines, 0.0, 0.0);
+            return;
+        }
+        none => {}
+    }
+    match ui::find_action(b, e.x, e.y, actions::SCREEN_SCROLL) {
+        some(z) => {
+            let target : i32 = if b.zones[z].arg == 1 { smooth::TARGET_READER } else { smooth::TARGET_SCREEN };
+            smooth::wheel(b, target, 0.0, e.dy, lines, 0.0, 0.0);
+            return;
+        }
+        none => {}
+    }
+    if b.mouse_on_page() {
+        let lay : Layout = b.layout();
+        smooth::wheel(b, smooth::TARGET_PAGE, e.dx, e.dy, lines, e.x - lay.content.x, e.y - lay.content.y);
+    }
+}
+
+// --- keyboard ----------------------------------------------------------------------------
+
+// A dialog first; then Escape for menus and the note picker; the browser's shortcuts;
+// the focused text field; the reader or a screen; the film; otherwise the page.
 fn key(mut b : Browser, e : Event) -> unit {
-    if e.kind == window::KEY_DOWN and shortcut(b, e) {
+    let down : bool = e.kind == window::KEY_DOWN;
+    if b.prompt.open {
+        if down {
+            prompt::handle(b, e);
+        }
+        return;
+    }
+    if down and e.key == window::KEY_ESCAPE {
+        if b.menu.open or b.sites.panel_open or b.notes.panel_open {
+            b.close_overlays();
+            return;
+        }
+        if b.notes.picking {
+            notes::cancel_pick(b);
+            b.dirty = true;
+            return;
+        }
+    }
+    if down and keys::shortcut(b, e) {
         b.dirty = true;
         return;
     }
@@ -185,61 +369,114 @@ fn key(mut b : Browser, e : Event) -> unit {
         b.dirty = true;
         return;
     }
+    if b.query.focused {
+        let result : i32 = b.query.handle(e);
+        if result == text_field::CHANGED {
+            screens::query_changed(b);
+        } elif result == text_field::CANCELLED {
+            b.query.blur();
+        }
+        b.dirty = true;
+        return;
+    }
+    let t : Tab = b.tabs[b.active];
+    if not t.is_web() or t.reader {
+        if down {
+            let dy : f32 = scroll_key(e.key, b.content_rect().h);
+            if dy != 0.0 {
+                if t.reader { reader::scroll_by(b, dy); } else { screens::scroll_by(b, dy); }
+            }
+        }
+        return;
+    }
     if video::key(b, e) {
         return;
     }
-    web::key(b.active_view(), e.key, e.codepoint, e.mods, e.kind == window::KEY_DOWN);
+    web::key(b.active_view(), e.key, e.codepoint, e.mods, down);
 }
 
-fn shortcut(mut b : Browser, e : Event) -> bool {
-    if e.is_shortcut('t') {
-        b.open_tab("");
-    } elif e.is_shortcut('w') {
-        b.close_active_tab();
-    } elif e.is_shortcut('l') or e.key == window::KEY_F1 + 5 {        // Ctrl+L, F6
-        b.focus_address();
-    } elif e.is_shortcut('r') or e.key == window::KEY_F1 + 4 {        // Ctrl+R, F5
-        b.reload();
-    } elif e.is_shortcut('q') {
-        b.running = false;
-    } elif e.ctrl() and e.key == window::KEY_TAB {
-        b.next_tab(if e.shift() { -1 } else { 1 });
-    } elif e.alt() and e.key == window::KEY_ARROW_LEFT {
-        b.go_back();
-    } elif e.alt() and e.key == window::KEY_ARROW_RIGHT {
-        b.go_forward();
-    } else {
-        return false;
+// How far a key scrolls a LumiWeb screen (positive = up, like the wheel).
+fn scroll_key(k : i32, page : f32) -> f32 {
+    if k == window::KEY_ARROW_DOWN { return -KEY_SCROLL; }
+    if k == window::KEY_ARROW_UP { return KEY_SCROLL; }
+    if k == window::KEY_PAGE_DOWN or k == window::KEY_SPACE { return -(page - 60.0); }
+    if k == window::KEY_PAGE_UP { return page - 60.0; }
+    if k == window::KEY_HOME { return 1000000.0; }
+    if k == window::KEY_END { return -1000000.0; }
+    0.0
+}
+
+fn text(mut b : Browser, e : Event) -> unit {
+    if b.prompt.open {
+        prompt::handle(b, e);
+    } elif b.address.focused {
+        b.address.handle(e);
+        b.dirty = true;
+    } elif b.query.focused {
+        if b.query.handle(e) == text_field::CHANGED {
+            screens::query_changed(b);
+        }
+        b.dirty = true;
+    } elif b.tabs[b.active].is_web() and not b.tabs[b.active].reader and not video::text(b, e.text) {
+        web::text(b.active_view(), e.text);
     }
-    true
 }
 
 // --- engine events ---------------------------------------------------------------------
 
 public fn web_event(mut b : Browser, e : WebEvent) -> unit {
-    if e.kind == web::VIEW_OPENED {
+    let kind : i32 = e.kind;
+    if kind == web::VIEW_OPENED {
         b.adopt_view(e.view, e.text);
+        return;
+    }
+    if kind == web::DOWNLOAD_REQUESTED {
+        downloads::start(b, e.text);
         return;
     }
     let i : usize = b.tab_for_view(e.view) ?? return;
     let is_active : bool = i == b.active;
-    let kind : i32 = e.kind;
 
     if kind == web::FRAME_READY {
-        if is_active {
-            b.show_frame(false);
+        // A screen shown in the tab hides its view: nothing to show from it.
+        if is_active and b.tabs[i].is_web() {
+            // Rendering starts now; the pixels are fetched once per drawn window
+            // frame (app.xro), however many frames arrive in between.
+            b.paint_page();
         }
-    } elif kind == web::SCRIPT_RESULT {
-        video::on_probe(b, i, e);
         return;
-    } elif kind == web::URL_CHANGED {
+    }
+    if kind == web::SCRIPT_RESULT {
+        // Each feature recognises the results it asked for.
+        if video::on_probe(b, i, e) { return; }
+        if history::on_result(b, i, e) { return; }
+        if power::on_result(b, i, e) { return; }
+        if reader::on_result(b, e) { return; }
+        notes::on_result(b, e);
+        return;
+    }
+    if not b.tabs[i].is_web() {
+        // News about a page a screen replaced: only closing matters.
+        if kind == web::CLOSE_REQUESTED {
+            b.close_tab(i);
+        }
+        return;
+    }
+
+    if kind == web::URL_CHANGED {
         b.tabs[i].url = e.text;
         video::on_url(b, i);
-        if is_active and not b.address.focused {
-            b.address.set_text(address::display(e.text));
+        passwords::update_count(b, i);
+        reader::page_changed(b, i);
+        if is_active {
+            if not b.address.focused {
+                b.address.set_text(address::display(e.text));
+            }
+            notes::refresh_page(b, false);
         }
     } elif kind == web::TITLE_CHANGED {
         b.tabs[i].title = e.text;
+        history::title_changed(b, i);
         if is_active {
             b.update_title();
         }
@@ -250,6 +487,14 @@ public fn web_event(mut b : Browser, e : WebEvent) -> unit {
         b.tabs[i].progress = e.value;
     } elif kind == web::LOAD_FINISHED {
         b.tabs[i].loading = false;
+        history::record(b, i);
+        passwords::on_load_finished(b, i);
+        notes::decorate(b, i);
+        let scroll : i64 = b.tabs[i].restore_scroll;
+        if scroll > 0 {
+            b.tabs[i].restore_scroll = 0;
+            web::run_script(b.tabs[i].view, f"window.scrollTo(0, {scroll})");
+        }
     } elif kind == web::FAVICON_CHANGED {
         b.tabs[i].update_favicon();
     } elif kind == web::HISTORY_CHANGED {
@@ -265,6 +510,16 @@ public fn web_event(mut b : Browser, e : WebEvent) -> unit {
     } elif kind == web::STATUS_TEXT {
         if is_active {
             b.status = e.text;
+        }
+    } elif kind == web::PERMISSION_REQUEST {
+        sites::on_permission(b, i, e);
+    } elif kind == web::LOGIN_SUBMITTED {
+        passwords::on_submitted(b, i, e.text);
+    } elif kind == web::BLOCKED_COUNT {
+        let n : u32 = e.value as u32;
+        if n != b.tabs[i].blocked {
+            b.tabs[i].blocked = n;
+            b.tabs[i].blocked_label = if n == 0 { "" } elif n > 999 { "999+" } else { f"{n}" };
         }
     } elif kind == web::CRASHED {
         b.tabs[i].loading = false;

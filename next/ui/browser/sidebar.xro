@@ -1,0 +1,418 @@
+// browser::sidebar — the tab strip on the left.
+//
+// Collapsed (the default) it is a column of site icons: tabs of the tree are
+// slightly indented, tabs of a group have a coloured bar, a folded branch shows
+// how many tabs it hides. After the mouse rests on it a moment (or for good when
+// pinned) it widens to show titles, group names and the controls to fold
+// branches and groups. Unpinned, the wide strip floats over the page; pinned, the
+// page moves aside.
+//
+// Everything in it is a ui zone (ui.xro), so clicks and right clicks (menus)
+// need no geometry of their own.
+
+use import gfx::anim;
+use import gfx::anim::Anim;
+use import gfx::color;
+use import gfx::color::Color;
+use import gfx::geom;
+use import gfx::geom::Rect;
+use import gfx::window;
+use crate::browser::actions;
+use crate::browser::backdrop;
+use crate::browser::address;
+use crate::browser::icons;
+use crate::browser::layout::Hit;
+use crate::browser::layout::Layout;
+use crate::browser::menu;
+use crate::browser::state::Browser;
+use crate::browser::strings;
+use crate::browser::tab::Tab;
+use crate::browser::theme;
+use crate::browser::tree;
+use crate::browser::tree::Row;
+use crate::browser::ui;
+use crate::browser::update;
+
+const PI : f32 = 3.14159265;
+const TILE_GAP : f32 = 4.0;
+
+public struct Sidebar {
+    public pinned : bool,
+    // 0 = icons only, 1 = wide; animated.
+    public open : Anim,
+    // When the mouse came over the strip (0 = it is not over it).
+    public hover_since : f64,
+    public scroll : f32,
+    public content_h : f32,
+}
+
+public fn new() -> Sidebar = Sidebar { pinned: false, open: anim::new(0.0, 14.0), hover_since: 0.0, scroll: 0.0, content_h: 0.0 };
+
+// How wide the strip is drawn now.
+public fn width(b : Browser) -> f32 {
+    let t : f32 = anim::ease_out_cubic(b.sidebar.open.value);
+    theme::SIDEBAR_WIDTH + (theme::SIDEBAR_EXPANDED - theme::SIDEBAR_WIDTH) * t
+}
+
+// Where the toolbar and the page start: right of the strip when it is pinned.
+public fn content_left(pinned : bool) -> f32 = if pinned { theme::SIDEBAR_EXPANDED } else { theme::SIDEBAR_WIDTH };
+
+public fn toggle_pin(mut b : Browser) -> unit {
+    b.sidebar.pinned = not b.sidebar.pinned;
+    b.sidebar.open.set(if b.sidebar.pinned { 1.0 } else { 0.0 });
+    b.sync_view_size();
+    b.dirty = true;
+}
+
+// The mouse moved: start the hover timer, or fold the strip when it leaves.
+public fn mouse_moved(mut b : Browser, x : f32, y : f32) -> unit {
+    let over : bool = x < width(b) and y >= 0.0;
+    if over {
+        if b.sidebar.hover_since == 0.0 {
+            b.sidebar.hover_since = window::time();
+        }
+    } else {
+        b.sidebar.hover_since = 0.0;
+        if not b.sidebar.pinned and not b.menu.open and not b.prompt.open {
+            b.sidebar.open.set(0.0);
+        }
+    }
+}
+
+// Each loop turn: widen after the mouse rested on the strip long enough.
+public fn tick(mut b : Browser) -> unit {
+    if b.sidebar.pinned or b.sidebar.hover_since == 0.0 or b.sidebar.open.target == 1.0 {
+        return;
+    }
+    if window::time() - b.sidebar.hover_since >= theme::SIDEBAR_HOVER_DELAY {
+        b.sidebar.open.set(1.0);
+        b.dirty = true;
+    }
+}
+
+// Whether `tick` is waiting to widen the strip (the loop must keep waking up).
+public fn waiting(b : Browser) -> bool =
+    not b.sidebar.pinned and b.sidebar.hover_since != 0.0 and b.sidebar.open.target != 1.0;
+
+// --- drawing ---------------------------------------------------------------------------------
+
+public fn draw(mut b : Browser, lay : Layout, now : f32) -> unit {
+    let w : f32 = width(b);
+    let t : f32 = anim::ease_out_cubic(b.sidebar.open.value);
+    let overlay : bool = not b.sidebar.pinned and t > 0.0;
+    let radius : f32 = if b.window.is_maximized() { 0.0 } else { theme::WINDOW_RADIUS };
+    let strip : Rect = geom::rect(0.0, 0.0, w, lay.height);
+    if overlay {
+        b.canvas.shadow(strip.offset(4.0, 0.0), radius, 16.0, color::faded(theme::shadow(), t));
+    }
+    // Docked, the sidebar is see-through: the window's gradient shows under it (as the
+    // vertical tabs of Firefox's Ash theme). Expanded over the page, it carries its own
+    // copy of that backdrop (the window's, cut to the strip) so the page stays hidden.
+    if overlay {
+        b.canvas.push_clip(strip);
+        backdrop::draw(b.canvas, geom::rect(0.0, 0.0, lay.width, lay.height), radius);
+        b.canvas.pop_clip();
+    }
+    b.canvas.push_clip(strip);
+    b.canvas.fill(geom::rect(0.0, 0.0, lay.width, lay.height), radius, theme::sidebar());
+    b.canvas.pop_clip();
+    if overlay {
+        b.canvas.fill(geom::rect(w - 1.0, 0.0, 1.0, lay.height), 0.0, theme::border());
+    }
+    // The strip itself catches clicks (empty parts drag the window).
+    ui::zone(b, strip, actions::SWALLOW, 0);
+
+    window_buttons(b, lay);
+    if t > 0.5 {
+        let pin : Rect = geom::rect(w - 34.0, (theme::TOOLBAR_HEIGHT - 26.0) / 2.0, 26.0, 26.0);
+        let pinned : bool = b.sidebar.pinned;
+        hover_fill(b, pin, ui::is_hot(b, actions::SIDEBAR_PIN, 0), theme::BUTTON_RADIUS);
+        icons::pin(b.canvas, pin, color::faded(if pinned { theme::accent() } else { theme::icon() }, t), pinned);
+        ui::zone(b, pin, actions::SIDEBAR_PIN, 0);
+    }
+
+    // Bottom tiles, from the bottom up.
+    let x : f32 = (theme::SIDEBAR_WIDTH - theme::TAB_SIZE) / 2.0;
+    let mut y : f32 = lay.height - theme::TAB_SIZE - 8.0;
+    tile(b, geom::rect(x, y, theme::TAB_SIZE, theme::TAB_SIZE), w, t, actions::MAIN_MENU, "Menu");
+    let menu_tile : Rect = geom::rect(x, y, theme::TAB_SIZE, theme::TAB_SIZE);
+    icons::settings(b.canvas, menu_tile, theme::icon(), theme::frame_start());
+    if update::visible(b.update_state, b.update_asked) {
+        y -= theme::TAB_SIZE + TILE_GAP;
+        let r : Rect = geom::rect(x, y, theme::TAB_SIZE, theme::TAB_SIZE);
+        let label : str = update::label(b);
+        tile(b, r, w, t, actions::UPDATE, label);
+        update_icon(b, r);
+    }
+    if b.downloads.visible {
+        y -= theme::TAB_SIZE + TILE_GAP;
+        let r : Rect = geom::rect(x, y, theme::TAB_SIZE, theme::TAB_SIZE);
+        let label : str = b.downloads.summary;
+        tile(b, r, w, t, actions::OPEN_DOWNLOADS, label);
+        downloads_icon(b, r);
+    }
+
+    // The tab list, scrollable between the window buttons and the tiles.
+    let top : f32 = theme::TOOLBAR_HEIGHT;
+    let bottom : f32 = y - 6.0;
+    let area : Rect = geom::rect(0.0, top, w, geom::max_f(bottom - top, 0.0));
+    ui::zone(b, area, actions::SIDEBAR_SCROLL, 0);
+    b.canvas.push_clip(area);
+    let rows : [Row] = tree::rows(b);
+    let mut ry : f32 = top + 2.0 - b.sidebar.scroll;
+    for k in 0..rows.len() {
+        let row : Row = rows[k];
+        if row.kind == tree::ROW_GROUP {
+            group_row(b, row.index, ry, w, t);
+            ry += theme::GROUP_ROW_HEIGHT + theme::ROW_GAP;
+        } else {
+            tab_row(b, row.index, row.depth, ry, w, t, now);
+            ry += theme::ROW_HEIGHT + theme::ROW_GAP;
+        }
+    }
+    // "+" after the last tab.
+    let plus : Rect = geom::rect(x, ry, theme::TAB_SIZE, theme::TAB_SIZE);
+    tile(b, plus, w, t, actions::NEW_TAB, "Nowa karta");
+    icons::plus(b.canvas, plus, theme::icon());
+    ry += theme::TAB_SIZE;
+    b.canvas.pop_clip();
+
+    b.sidebar.content_h = ry + b.sidebar.scroll - top;
+    let max_scroll : f32 = geom::max_f(b.sidebar.content_h - area.h, 0.0);
+    if b.sidebar.scroll > max_scroll {
+        b.sidebar.scroll = max_scroll;
+    }
+    let content_h : f32 = b.sidebar.content_h;
+    let scroll : f32 = b.sidebar.scroll;
+    ui::scrollbar(b, area, content_h, scroll);
+}
+
+// Scrolls the tab list by a wheel step.
+public fn scroll_by(mut b : Browser, dy : f32) -> unit {
+    b.sidebar.scroll = geom::max_f(b.sidebar.scroll - dy, 0.0);
+    b.dirty = true;
+}
+
+fn window_buttons(mut b : Browser, lay : Layout) -> unit {
+    window_button(b, lay.close, theme::close_button(), b.hovered == Hit::Close);
+    window_button(b, lay.minimize, theme::minimize_button(), b.hovered == Hit::Minimize);
+    window_button(b, lay.maximize, theme::maximize_button(), b.hovered == Hit::Maximize);
+}
+
+fn window_button(mut b : Browser, r : Rect, c : Color, hot : bool) -> unit {
+    b.canvas.circle(r.center_x(), r.center_y(), r.w / 2.0, if hot { c } else { color::faded(c, 0.85) });
+}
+
+fn hover_fill(mut b : Browser, r : Rect, hot : bool, radius : f32) -> unit {
+    if hot {
+        b.canvas.fill(r, radius, theme::surface_hover());
+    }
+}
+
+// A square tile at `r` that, in the wide strip, also shows `text` to its right.
+fn tile(mut b : Browser, r : Rect, w : f32, t : f32, action : i32, text : str) -> unit {
+    let row : Rect = geom::rect(r.x, r.y, geom::max_f(r.w, (w - r.x - 8.0) * t + r.w * (1.0 - t)), r.h);
+    let hot : bool = ui::is_hot(b, action, 0);
+    hover_fill(b, row, hot, theme::TAB_RADIUS);
+    if t > 0.3 {
+        let text_r : Rect = geom::rect(r.right() + 6.0, r.y, w - r.right() - 16.0, r.h);
+        ui::label(b, text_r, text, theme::FONT_SIZE, color::faded(theme::text(), t));
+    } elif hot and text.len() > 0 {
+        b.tip_text = text;
+        b.tip_anchor = r;
+    }
+    ui::zone(b, row, action, 0);
+}
+
+fn group_row(mut b : Browser, g : usize, y : f32, w : f32, t : f32) -> unit {
+    let group : tree::Group = b.groups[g];
+    let col : Color = theme::group_color(group.color);
+    let h : f32 = theme::GROUP_ROW_HEIGHT;
+    let r : Rect = geom::rect(6.0, y, w - 12.0, h);
+    let arg : i64 = g as i64;
+    let hot : bool = ui::is_hot(b, actions::GROUP_TOGGLE, arg);
+    if hot {
+        b.canvas.fill(r, 6.0, theme::surface_hover());
+    }
+    let count : usize = group_size(b, group.id);
+    if t < 0.3 {
+        // A coloured pill with the group's initial.
+        let pill : Rect = geom::rect((theme::SIDEBAR_WIDTH - theme::TAB_SIZE) / 2.0, y + 3.0, theme::TAB_SIZE, h - 6.0);
+        b.canvas.fill(pill, pill.h / 2.0, color::faded(col, if group.collapsed { 0.55 } else { 0.9 }));
+        let initial : str = first_letter(group.name);
+        ui::label_centered(b, pill, if group.collapsed { f"{initial}{count}" } else { initial }, theme::SMALL_FONT_SIZE - 1.0, theme::background());
+        if hot {
+            b.tip_text = f"{group.name} · {count} {strings::plural(count as i64, "karta", "karty", "kart")}";
+            b.tip_anchor = pill;
+        }
+    } else {
+        icons::twisty(b.canvas, geom::rect(r.x + 2.0, y, 16.0, h), not group.collapsed, color::faded(theme::icon(), t));
+        b.canvas.circle(r.x + 26.0, r.center_y(), 4.5, col);
+        let name_r : Rect = geom::rect(r.x + 38.0, y, r.w - 70.0, h);
+        ui::label(b, name_r, group.name, theme::SMALL_FONT_SIZE + 1.0, color::faded(theme::text(), t));
+        let n : str = f"{count}";
+        let nw : f32 = ui::text_width(b, n, theme::SMALL_FONT_SIZE);
+        b.canvas.text(theme::FONT_UI, n, r.right() - nw - 8.0, b.canvas.baseline(theme::FONT_UI, r.center_y(), theme::SMALL_FONT_SIZE),
+            theme::SMALL_FONT_SIZE, color::faded(theme::text_dim(), t));
+    }
+    ui::zone_with_menu(b, r, actions::GROUP_TOGGLE, arg, menu::MENU_GROUP);
+}
+
+fn group_size(b : Browser, id : u64) -> usize {
+    let mut n : usize = 0;
+    for i in 0..b.tabs.len() {
+        if b.tabs[i].group == id {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn tab_row(mut b : Browser, i : usize, depth : i32, y : f32, w : f32, t : f32, now : f32) -> unit {
+    let tab : Tab = b.tabs[i];
+    let arg : i64 = i as i64;
+    let d : f32 = (if depth > theme::MAX_DEPTH { theme::MAX_DEPTH } else { depth }) as f32;
+    let collapsed_indent : f32 = (if depth > 2 { 2 } else { depth }) as f32 * theme::INDENT_COLLAPSED;
+    let indent : f32 = collapsed_indent + (d * theme::INDENT_EXPANDED - collapsed_indent) * t;
+    let x : f32 = (theme::SIDEBAR_WIDTH - theme::TAB_SIZE) / 2.0 + indent;
+    let full_w : f32 = w - x - 8.0;
+    let row : Rect = geom::rect(x, y, theme::TAB_SIZE + (full_w - theme::TAB_SIZE) * t, theme::ROW_HEIGHT);
+    let tile_r : Rect = geom::rect(x, y, theme::TAB_SIZE, theme::ROW_HEIGHT);
+    let is_active : bool = i == b.active;
+    let hot : bool = ui::is_hot(b, actions::ACTIVATE_TAB, arg) or ui::is_hot(b, actions::CLOSE_TAB, arg)
+        or ui::is_hot(b, actions::TOGGLE_BRANCH, arg);
+
+    // Group bar and active marker on the strip's left edge.
+    if tab.group != 0 {
+        match tree::group_index(b, tab.group) {
+            some(g) => {
+                let gc : u32 = b.groups[g].color;
+                b.canvas.fill(geom::rect(3.0, y, 3.0, theme::ROW_HEIGHT + theme::ROW_GAP), 1.5, theme::group_color(gc));
+            }
+            none => {}
+        }
+    }
+    // Every tab sits in a round disc with a thin ring; the active one has an accent
+    // ring. When the sidebar is wide, the highlight grows into a pill around the title.
+    if is_active {
+        b.canvas.fill(row, theme::TAB_RADIUS, theme::surface_active());
+    } elif hot {
+        b.canvas.fill(row, theme::TAB_RADIUS, theme::surface_hover());
+    }
+    let disc : Rect = tile_r.centered(theme::TAB_SIZE - 2.0, theme::TAB_SIZE - 2.0);
+    b.canvas.fill_bordered(disc, disc.w / 2.0, theme::tab_disc(), 1.0, if is_active { theme::tab_ring_active() } else { theme::tab_ring() });
+
+    let icon : Rect = tile_r.centered(theme::FAVICON_SIZE, theme::FAVICON_SIZE);
+    if tab.has_favicon {
+        // A sleeping tab (browser/power.xro) is drawn faded.
+        b.canvas.image(tab.favicon, icon, 4.0, if tab.asleep { 0.4 } else { 1.0 });
+    } else {
+        letter_icon(b, icon, tab);
+        if tab.asleep {
+            b.canvas.fill(icon, icon.w / 2.0, color::faded(theme::background(), 0.6));
+        }
+    }
+    if tab.loading {
+        let start : f32 = now * 5.0;
+        b.canvas.arc(tile_r.center_x(), tile_r.center_y(), tile_r.w / 2.0 - 3.0, start, start + PI * 1.2, 2.0, theme::accent());
+    }
+    ui::zone_with_menu(b, row, actions::ACTIVATE_TAB, arg, menu::MENU_TAB);
+
+    let children : bool = tree::has_children(b, i);
+    let hidden : usize = if children and tab.collapsed { tree::descendants(b, i) } else { 0 };
+    if t > 0.3 {
+        // Title, branch toggle and close button.
+        let mut right : f32 = row.right() - 4.0;
+        if hot {
+            let close : Rect = geom::rect(right - 20.0, row.center_y() - 10.0, 20.0, 20.0);
+            ui::close_button(b, close, actions::CLOSE_TAB, arg);
+            right = close.x - 2.0;
+        }
+        if children {
+            let tw : Rect = geom::rect(right - 20.0, row.center_y() - 10.0, 20.0, 20.0);
+            if ui::is_hot(b, actions::TOGGLE_BRANCH, arg) {
+                b.canvas.fill(tw, 5.0, theme::surface_hover());
+            }
+            icons::twisty(b.canvas, tw, not tab.collapsed, theme::icon());
+            ui::zone(b, tw, actions::TOGGLE_BRANCH, arg);
+            right = tw.x - 2.0;
+            if hidden > 0 {
+                let n : str = f"+{hidden}";
+                let nw : f32 = ui::text_width(b, n, theme::SMALL_FONT_SIZE);
+                b.canvas.text(theme::FONT_UI, n, right - nw, b.canvas.baseline(theme::FONT_UI, row.center_y(), theme::SMALL_FONT_SIZE),
+                    theme::SMALL_FONT_SIZE, theme::text_dim());
+                right -= nw + 4.0;
+            }
+        }
+        let title_r : Rect = geom::rect(tile_r.right() + 2.0, y, right - tile_r.right() - 4.0, theme::ROW_HEIGHT);
+        let title : str = tab.label();
+        ui::label(b, title_r, title, theme::FONT_SIZE, color::faded(if is_active { theme::text() } else { color::mix(theme::text_dim(), theme::text(), 0.5) }, t));
+    } else {
+        if hidden > 0 {
+            // How many tabs the folded branch hides.
+            let badge : Rect = geom::rect(tile_r.right() - 12.0, tile_r.bottom() - 12.0, 14.0, 12.0);
+            b.canvas.fill(badge, 6.0, theme::accent_2());
+            ui::label_centered(b, badge, f"{hidden}", theme::SMALL_FONT_SIZE - 2.0, theme::text());
+        }
+        if hot {
+            let badge : Rect = geom::rect(tile_r.right() - 11.0, tile_r.y - 3.0, 14.0, 14.0);
+            let close_hot : bool = ui::is_hot(b, actions::CLOSE_TAB, arg);
+            b.canvas.circle(badge.center_x(), badge.center_y(), badge.w / 2.0, if close_hot { theme::close_button() } else { theme::tooltip() });
+            icons::cross(b.canvas, badge.centered(6.0, 6.0), theme::text(), 1.4);
+            ui::zone(b, badge, actions::CLOSE_TAB, arg);
+            if ui::is_hot(b, actions::ACTIVATE_TAB, arg) {
+                b.tip_text = tab.label();
+                b.tip_anchor = tile_r;
+            }
+        }
+    }
+}
+
+// Placeholder icon: the first letter of the page's host on an accent tile.
+fn letter_icon(mut b : Browser, r : Rect, t : Tab) -> unit {
+    b.canvas.fill(r, r.w / 2.0, if t.is_blank() or not t.is_web() { theme::surface() } else { theme::accent_2() });
+    let label : str = if t.is_blank() { "+" } elif not t.is_web() { first_letter(t.title) } else { first_letter(address::display(t.url)) };
+    ui::label_centered(b, r.inset(-4.0), label, theme::SMALL_FONT_SIZE, theme::text());
+}
+
+fn first_letter(text : str) -> str {
+    let mut start : usize = 0;
+    if address::starts_with(text, "www.") {
+        start = 4;
+    }
+    if start >= text.len() {
+        return "?";
+    }
+    let c : u8 = text[start];
+    if c >= 'a' as u8 and c <= 'z' as u8 {
+        return f"{(c - 32) as char}";
+    }
+    let mut end : usize = start + 1;
+    while end < text.len() and (text[end] & 0xc0) == 0x80 {
+        end += 1;
+    }
+    text[start..end]
+}
+
+fn update_icon(mut b : Browser, r : Rect) -> unit {
+    let state : u32 = b.update_state;
+    let col : Color = if state == update::INSTALLED { theme::maximize_button() }
+        elif state == update::FAILED { theme::close_button() }
+        elif state == update::INSTALLING { theme::icon() }
+        else { theme::accent() };
+    icons::download(b.canvas, r, col);
+    if state == update::INSTALLING {
+        // A still ring, not a spinner: a build can take an hour, and an animation
+        // would keep redrawing the window the whole time.
+        b.canvas.arc(r.center_x(), r.center_y(), r.w / 2.0 - 3.0, -PI * 0.5, PI, 2.0, theme::accent());
+    }
+}
+
+fn downloads_icon(mut b : Browser, r : Rect) -> unit {
+    let progress : f32 = b.downloads.progress;
+    let active : bool = b.downloads.active > 0;
+    icons::download(b.canvas, r.centered(16.0, 16.0), if active { theme::accent() } else { theme::icon() });
+    if active {
+        icons::ring(b.canvas, r, progress, theme::accent(), theme::border());
+    }
+}

@@ -4,13 +4,25 @@ use import std::env;
 use import lumigfx;
 use import gfx::window;
 use import gfx::window::Event;
+use crate::browser::actions;
+use crate::browser::cookies;
+use crate::browser::db;
+use crate::browser::downloads;
 use crate::browser::draw;
 use crate::browser::player;
 use crate::browser::video;
 use crate::browser::input;
+use crate::browser::notes;
+use crate::browser::power;
+use crate::browser::sessions;
+use crate::browser::sidebar;
+use crate::browser::sites;
+use crate::browser::smooth;
+use crate::browser::strings;
 use crate::browser::state;
 use crate::browser::state::Browser;
 use crate::browser::theme;
+use crate::browser::update;
 use crate::browser::web;
 use crate::browser::web::WebEvent;
 
@@ -18,6 +30,11 @@ const WINDOW_WIDTH : u32 = 1280;
 const WINDOW_HEIGHT : u32 = 820;
 // While nothing moves, wake up at least this often to let the engine work.
 const IDLE_TIMEOUT_MS : i32 = 50;
+const REFRESH_CHECK_EVERY : f64 = 2.0;
+
+// Seconds between frames for the window's monitor, a little under one refresh so a
+// frame is never a whole refresh late.
+fn refresh_interval_of(b : Browser) -> f64 = 1.0 / b.window.refresh_hz() as f64 - 0.001;
 
 public fn run() -> unit ! str {
     window::init()?;
@@ -26,19 +43,44 @@ public fn run() -> unit ! str {
     let engine_name : str = web::init(lumigfx::lg_wake_callback(), state::profile_dir())?;
     web::set_color_scheme(theme::PAGE_SCHEME);
     player::init(lumigfx::lg_wake_callback());
+    update::init(lumigfx::lg_wake_callback());
+    // History, site settings, notes and downloads (SQLite in the profile folder).
+    db::open(state::profile_dir(), lumigfx::lg_wake_callback())?;
+    sites::load_all();
     let mut b : Browser = state::new(win, engine_name)?;
 
-    // `lumiweb <url>` opens that page; otherwise a blank tab.
+    // Cookie rules first: "until the browser closes" also covers a quit that never
+    // happened (a crash).
+    cookies::clean(b, true);
+    // `lumiweb <url>` opens that page; otherwise the last session (if the setting
+    // says so) or a blank tab.
     let first : str = if env::arg_count() > 1 { env::arg(1) } else { "" };
-    b.open_tab(first);
+    if first.len() > 0 or not sessions::restore_at_start(b) {
+        b.open_tab(first);
+    }
 
     // Testing aid: LUMIWEB_CAPTURE=shot.png [LUMIWEB_CAPTURE_AFTER=seconds] saves one
     // frame of the window and quits. The window stays interactive meanwhile.
     let capture_path : str = env::var("LUMIWEB_CAPTURE") ?? "";
     let capture_after : f64 = seconds(env::var("LUMIWEB_CAPTURE_AFTER") ?? "5");
     let mut capture_frames : i32 = -1;
+    // Testing aid: LUMIWEB_RUN=reader,site-panel runs those commands (actions::name_of,
+    // or "number:argument" for internal ones), one per second from LUMIWEB_RUN_AFTER
+    // seconds on (default 4), as if chosen by the user.
+    let run_list : str = env::var("LUMIWEB_RUN") ?? "";
+    let run_after : f64 = seconds(env::var("LUMIWEB_RUN_AFTER") ?? "4");
+    let run_names : [str] = if run_list.len() == 0 { [] } else { strings::split(run_list, ',' as u8) };
+    let mut run_next : usize = 0;
 
     let mut last : f64 = window::time();
+    let mut drawn_at : f64 = 0.0;
+    // At most one frame per screen refresh (the surface presents without waiting,
+    // see lumigfx gpu.rs), re-read now and then in case the window moved monitors.
+    let mut refresh_interval : f64 = refresh_interval_of(b);
+    if b.perf.on {
+        print(f"perf: ekran {b.window.refresh_hz()} Hz");
+    }
+    let mut refresh_checked : f64 = last;
     let mut animating : bool = false;
     while b.running {
         if capture_path.len() > 0 and capture_frames < 0 and window::time() > capture_after {
@@ -46,7 +88,22 @@ public fn run() -> unit ! str {
             b.dirty = true;
             capture_frames = 2;
         }
-        window::pump(if animating or b.dirty { 0 } else { IDLE_TIMEOUT_MS });
+        if run_next < run_names.len() and window::time() > run_after + run_next as f64 {
+            run_command(b, run_names[run_next]);
+            run_next += 1;
+        }
+        if window::time() - refresh_checked > REFRESH_CHECK_EVERY {
+            refresh_interval = refresh_interval_of(b);
+            refresh_checked = window::time();
+        }
+        // Wait for the next allowed frame: the screen's refresh, or low-power mode's slower one.
+        let low_power_interval : f64 = power::frame_interval(b);
+        let interval : f64 = if low_power_interval > refresh_interval { low_power_interval } else { refresh_interval };
+        let wait_frame : f64 = drawn_at + interval - window::time();
+        let busy_wait : i32 = if interval > 0.0 and wait_frame > 0.0 { (wait_frame * 1000.0) as i32 + 1 } else { 0 };
+        window::pump(if animating or b.dirty { busy_wait } else { IDLE_TIMEOUT_MS });
+        // The wait for events is not work: the turn is timed from here.
+        let turn_started : f64 = window::time();
         while b.running {
             let e : Event = window::next_event() ?? break;
             input::window_event(b, e);
@@ -58,6 +115,17 @@ public fn run() -> unit ! str {
             input::web_event(b, e);
         }
         video::tick(b);
+        update::tick(b);
+        sidebar::tick(b);
+        downloads::tick(b);
+        notes::tick(b);
+        power::tick(b);
+        sessions::tick(b);
+        cookies::tick(b);
+        if b.toast_until > 0.0 and window::time() >= b.toast_until {
+            b.toast_until = 0.0;
+            b.dirty = true;
+        }
 
         let now : f64 = window::time();
         let dt : f32 = (now - last) as f32;
@@ -67,8 +135,16 @@ public fn run() -> unit ! str {
         if capture_frames > 0 {
             b.dirty = true;
         }
-        if b.dirty or animating {
+        let frame_due : bool = interval == 0.0 or now - drawn_at >= interval or capture_frames > 0;
+        if (b.dirty or animating) and frame_due {
+            drawn_at = now;
+            if b.page_frame_pending {
+                b.page_frame_pending = false;
+                b.show_frame(false);
+            }
+            let draw_started : f64 = window::time();
             draw::frame(b);
+            b.perf.drew(window::time() - draw_started);
             b.dirty = false;
             if capture_frames > 0 {
                 capture_frames -= 1;
@@ -77,8 +153,29 @@ public fn run() -> unit ! str {
                 }
             }
         }
+        b.perf.turn(window::time() - turn_started);
     }
+    // The tabs as they were, and the cookie rules for a closing browser.
+    sessions::snapshot(b, "", true);
+    cookies::clean(b, true);
     web::shutdown();
+}
+
+fn run_command(mut b : Browser, text : str) -> unit {
+    let name : str = strings::trim(text);
+    // "142:5" = internal command 142 with argument 5 (rows of screens…).
+    if strings::contains(name, ":") {
+        let number : i64 = strings::parse_int(strings::before(name, ":")) ?? 0;
+        let arg : i64 = strings::parse_int(strings::after(name, ":")) ?? 0;
+        actions::run(b, number as i32, arg);
+        return;
+    }
+    let action : i32 = actions::by_name(name);
+    if action == actions::NONE {
+        print(f"lumiweb: LUMIWEB_RUN: unknown command {name}");
+    } else {
+        actions::run(b, action, -1);
+    }
 }
 
 // Whole seconds from text ("8" -> 8.0); 5 if it is not a number.
@@ -97,6 +194,15 @@ fn seconds(text : str) -> f64 {
 // Advances hover effects and the like; true while anything still moves.
 fn step_animations(mut b : Browser, dt : f32) -> bool {
     let mut moving : bool = false;
+    if b.sidebar.open.step(dt) {
+        moving = true;
+    }
+    if sidebar::waiting(b) {
+        moving = true;               // about to widen the sidebar
+    }
+    if smooth::step(b, dt) {
+        moving = true;               // a mouse wheel's scroll is still sliding
+    }
     for i in 0..b.tabs.len() {
         if b.tabs[i].hover.step(dt) {
             moving = true;

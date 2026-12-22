@@ -204,13 +204,23 @@ impl Gpu {
         };
         // COPY_SRC lets `lg_window_capture` read frames back, where the platform allows it.
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | (caps.usages & wgpu::TextureUsages::COPY_SRC);
+        // Mailbox: a finished frame replaces the waiting one, so presenting never blocks
+        // the UI thread (which also drives the web engine) and input shows up on the
+        // next refresh. The caller paces frames itself (lg_window_refresh_hz). Fifo
+        // (classic vsync) where Mailbox is missing.
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::AutoVsync
+        };
         let config = wgpu::SurfaceConfiguration {
             usage,
             format: self.surface_format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
-            desired_maximum_frame_latency: 2,
+            present_mode,
+            // One frame in flight: less queued work between input and screen.
+            desired_maximum_frame_latency: 1,
             alpha_mode,
             view_formats: vec![],
             color_space: wgpu::SurfaceColorSpace::Auto,

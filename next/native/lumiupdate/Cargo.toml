@@ -1,0 +1,13 @@
+[package]
+name = "lumiupdate"
+version = "0.1.0"
+edition = "2021"
+description = "Runs LumiWeb's updater (next/update.sh) in the background, with a flat C ABI for xore"
+license = "MIT"
+
+[lib]
+name = "lumiupdate"
+crate-type = ["cdylib"]
+
+# No dependencies: the work is done by update.sh; this only runs it and reads its output.
+[dependencies]

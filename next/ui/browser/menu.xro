@@ -1,0 +1,286 @@
+// browser::menu — context menus (right click) and the main menu.
+//
+// A menu is a list of items, each a command (actions.xro) with its argument. The
+// builders below fill it for what was clicked; `draw` shows it at the mouse and
+// registers its items as zones, so choosing one is an ordinary zone click.
+// Clicking anywhere else closes it (input.xro).
+
+use import gfx::color;
+use import gfx::color::Color;
+use import gfx::geom;
+use import gfx::geom::Rect;
+use crate::browser::actions;
+use crate::browser::passwords;
+use crate::browser::db;
+use crate::browser::state::Browser;
+use crate::browser::tab::Tab;
+use crate::browser::theme;
+use crate::browser::tree;
+use crate::browser::ui;
+
+// What a zone's right click opens (ui::Zone.menu).
+public const MENU_NONE : i32 = 0;
+public const MENU_TAB : i32 = 1;            // arg: tab index
+public const MENU_GROUP : i32 = 2;          // arg: group index
+public const MENU_PAGE : i32 = 3;
+public const MENU_HISTORY_ROW : i32 = 4;    // arg: row
+public const MENU_DOWNLOAD : i32 = 5;       // arg: download id
+public const MENU_SESSION : i32 = 6;        // arg: snapshot id
+
+public struct Item {
+    public label : str,
+    public action : i32,
+    public arg : i64,
+    public separator : bool,
+    // -1 = a plain item, 0/1 = a check box, off/on.
+    public check : i32,
+}
+
+public struct Menu {
+    public open : bool,
+    public x : f32,
+    public y : f32,
+    public items : [Item],
+    // Where it was drawn, to tell clicks inside from clicks outside.
+    public rect : Rect,
+    // The link under the mouse when a page menu opened ("" = none).
+    public link : str,
+}
+
+public fn new() -> Menu = Menu { open: false, x: 0.0, y: 0.0, items: [], rect: geom::rect(0.0, 0.0, 0.0, 0.0), link: "" };
+
+fn start(mut b : Browser) -> unit {
+    b.close_overlays();
+    b.menu.open = true;
+    b.menu.x = b.mouse_x;
+    b.menu.y = b.mouse_y;
+    b.menu.items = [];
+    b.menu.link = "";
+    b.dirty = true;
+}
+
+fn add(mut b : Browser, label : str, action : i32, arg : i64) -> unit {
+    b.menu.items.push(Item { label, action, arg, separator: false, check: -1 });
+}
+
+fn add_check(mut b : Browser, label : str, action : i32, arg : i64, on : bool) -> unit {
+    b.menu.items.push(Item { label, action, arg, separator: false, check: if on { 1 } else { 0 } });
+}
+
+fn add_command(mut b : Browser, action : i32, arg : i64) -> unit {
+    add(b, actions::label(action), action, arg);
+}
+
+fn separator(mut b : Browser) -> unit {
+    let n : usize = b.menu.items.len();
+    if n > 0 and not b.menu.items[n - 1].separator {
+        b.menu.items.push(Item { label: "", action: actions::NONE, arg: 0, separator: true, check: -1 });
+    }
+}
+
+public fn close(mut b : Browser) -> unit {
+    b.menu.open = false;
+    b.dirty = true;
+}
+
+// Opens the menu a zone asked for (ui::Zone.menu).
+public fn open_for(mut b : Browser, kind : i32, arg : i64) -> unit {
+    if kind == MENU_TAB {
+        for_tab(b, arg as usize);
+    } elif kind == MENU_GROUP {
+        for_group(b, arg as usize);
+    } elif kind == MENU_PAGE {
+        for_page(b);
+    } elif kind == MENU_HISTORY_ROW {
+        start(b);
+        add(b, "Otwórz", actions::HISTORY_OPEN, arg);
+        add(b, "Otwórz w nowej karcie", actions::HISTORY_OPEN_NEW_TAB, arg);
+        separator(b);
+        add(b, "Usuń z historii", actions::HISTORY_DELETE, arg);
+    } elif kind == MENU_DOWNLOAD {
+        start(b);
+        add(b, "Wstrzymaj", actions::DL_PAUSE, arg);
+        add(b, "Wznów", actions::DL_RESUME, arg);
+        add(b, "Anuluj", actions::DL_CANCEL, arg);
+        separator(b);
+        add(b, "Sprawdź sumę SHA-256…", actions::DL_VERIFY, arg);
+        add(b, "Usuń z listy", actions::DL_FORGET, arg);
+    } elif kind == MENU_SESSION {
+        start(b);
+        add(b, "Przywróć zamiast obecnych kart", actions::SESSION_RESTORE, arg);
+        add(b, "Dodaj karty do obecnych", actions::SESSION_ADD, arg);
+        separator(b);
+        add(b, "Nazwij…", actions::SESSION_RENAME, arg);
+        add(b, "Usuń", actions::SESSION_DELETE, arg);
+    }
+}
+
+fn for_tab(mut b : Browser, i : usize) -> unit {
+    if i >= b.tabs.len() {
+        return;
+    }
+    start(b);
+    let t : Tab = b.tabs[i];
+    let arg : i64 = i as i64;
+    add(b, "Powiel kartę", actions::DUPLICATE_TAB, arg);
+    if tree::has_children(b, i) {
+        add(b, if t.collapsed { "Rozwiń gałąź" } else { "Zwiń gałąź" }, actions::TOGGLE_BRANCH, arg);
+        add(b, "Zamknij gałąź", actions::CLOSE_BRANCH, arg);
+    }
+    separator(b);
+    add(b, "Nowa grupa z karty…", actions::GROUP_NEW, arg);
+    for g in 0..b.groups.len() {
+        if b.groups[g].id != t.group {
+            let name : str = b.groups[g].name;
+            add(b, f"Przenieś do grupy „{name}”", actions::GROUP_ADD, actions::pack(arg, g as i64));
+        }
+    }
+    if t.group != 0 {
+        add(b, "Usuń z grupy", actions::GROUP_REMOVE, arg);
+    }
+    add_command(b, actions::GROUP_BY_DOMAIN, 0);
+    separator(b);
+    if i != b.active and not t.asleep and t.view != 0 {
+        add_command(b, actions::SLEEP_TAB, arg);
+    }
+    add(b, "Zamknij kartę", actions::CLOSE_TAB, arg);
+}
+
+fn for_group(mut b : Browser, g : usize) -> unit {
+    if g >= b.groups.len() {
+        return;
+    }
+    start(b);
+    let group : tree::Group = b.groups[g];
+    let arg : i64 = g as i64;
+    add(b, "Nowa karta w grupie", actions::GROUP_NEW_TAB, arg);
+    add(b, "Zmień nazwę…", actions::GROUP_RENAME, arg);
+    let next : u32 = (group.color + 1) % theme::GROUP_COLORS;
+    add(b, f"Kolor: {theme::group_color_name(next)}", actions::GROUP_COLOR, actions::pack(arg, next as i64));
+    add(b, if group.collapsed { "Rozwiń grupę" } else { "Zwiń grupę" }, actions::GROUP_TOGGLE, arg);
+    separator(b);
+    add(b, "Rozgrupuj", actions::GROUP_UNGROUP, arg);
+    add(b, "Zamknij wszystkie karty grupy", actions::GROUP_CLOSE, arg);
+}
+
+fn for_page(mut b : Browser) -> unit {
+    let link : str = b.status;
+    start(b);
+    b.menu.link = link;
+    add_command(b, actions::BACK, 0);
+    add_command(b, actions::FORWARD, 0);
+    add_command(b, actions::RELOAD, 0);
+    if link.len() > 0 {
+        separator(b);
+        add_command(b, actions::OPEN_LINK_NEW_TAB, 0);
+        add_command(b, actions::DOWNLOAD_LINK, 0);
+    }
+    separator(b);
+    let reader_on : bool = b.tabs[b.active].reader;
+    add_check(b, actions::label(actions::READER), actions::READER, 0, reader_on);
+    add_command(b, actions::NOTE_ADD, 0);
+    add_command(b, actions::NOTE_PICK, 0);
+    add_command(b, actions::SITE_PANEL, 0);
+    add_command(b, actions::GENERATE_PASSWORD, 0);
+    separator(b);
+    add_command(b, actions::ZOOM_IN, 0);
+    add_command(b, actions::ZOOM_OUT, 0);
+    add_command(b, actions::ZOOM_RESET, 0);
+}
+
+// The key button's menu: fill in one of the site's saved logins.
+public fn logins(mut b : Browser) -> unit {
+    let rows : db::Rows = passwords::site_logins(b) catch { return; };
+    start(b);
+    for r in 0..rows.count {
+        let user : str = rows.text(r, 1);
+        let who : str = if user.len() > 0 { user } else { "(bez nazwy użytkownika)" };
+        add(b, f"Wypełnij: {who}", actions::PW_FILL, rows.int(r, 0));
+    }
+    rows.free();
+    separator(b);
+    add_command(b, actions::GENERATE_PASSWORD, 0);
+    add(b, "Zarządzaj hasłami…", actions::OPEN_PASSWORDS, 0);
+}
+
+// The menu of the sidebar's bottom tile.
+public fn main(mut b : Browser) -> unit {
+    let pinned : bool = b.sidebar.pinned;
+    let low : bool = b.power.low;
+    start(b);
+    add_command(b, actions::OPEN_HISTORY, 0);
+    add_command(b, actions::OPEN_DOWNLOADS, 0);
+    add_command(b, actions::OPEN_NOTES, 0);
+    add_command(b, actions::OPEN_SITES, 0);
+    add_command(b, actions::OPEN_SHORTCUTS, 0);
+    add_command(b, actions::OPEN_SESSIONS, 0);
+    add_command(b, actions::OPEN_COOKIES, 0);
+    add_command(b, actions::OPEN_PASSWORDS, 0);
+    separator(b);
+    add_command(b, actions::SAVE_SESSION, 0);
+    add_command(b, actions::SLEEP_OTHERS, 0);
+    add_check(b, actions::label(actions::LOW_POWER), actions::LOW_POWER, 0, low);
+    separator(b);
+    add_check(b, actions::label(actions::SIDEBAR_PIN), actions::SIDEBAR_PIN, 0, pinned);
+    add_command(b, actions::GROUP_BY_DOMAIN, 0);
+    add_command(b, actions::REOPEN_TAB, 0);
+    separator(b);
+    add_command(b, actions::QUIT, 0);
+}
+
+// --- drawing ---------------------------------------------------------------------------------
+
+const SEPARATOR_H : f32 = 9.0;
+const PADDING : f32 = 5.0;
+
+public fn draw(mut b : Browser, width : f32, height : f32) -> unit {
+    if not b.menu.open or b.menu.items.len() == 0 {
+        return;
+    }
+    let mut h : f32 = PADDING * 2.0;
+    for i in 0..b.menu.items.len() {
+        h += if b.menu.items[i].separator { SEPARATOR_H } else { theme::MENU_ROW };
+    }
+    let w : f32 = theme::MENU_WIDTH;
+    // Inside the window: flip left/up when there is no room.
+    let mut x : f32 = b.menu.x;
+    let mut y : f32 = b.menu.y;
+    if x + w > width - 6.0 { x = geom::max_f(x - w, 6.0); }
+    if y + h > height - 6.0 { y = geom::max_f(height - 6.0 - h, 6.0); }
+    let r : Rect = geom::rect(x, y, w, h);
+    b.menu.rect = r;
+    ui::panel(b, r);
+    ui::zone(b, r, actions::SWALLOW, 0);
+
+    let mut row_y : f32 = y + PADDING;
+    for i in 0..b.menu.items.len() {
+        let item : Item = b.menu.items[i];
+        if item.separator {
+            b.canvas.fill(geom::rect(x + 10.0, row_y + SEPARATOR_H / 2.0, w - 20.0, 1.0), 0.0, theme::border());
+            row_y += SEPARATOR_H;
+            continue;
+        }
+        let row : Rect = geom::rect(x + PADDING, row_y, w - PADDING * 2.0, theme::MENU_ROW);
+        if ui::is_hot(b, item.action, item.arg) {
+            b.canvas.fill(row, 7.0, theme::surface_hover());
+        }
+        let text_x : f32 = row.x + 28.0;
+        if item.check >= 0 {
+            check_box(b, geom::rect(row.x + 8.0, row.center_y() - 6.0, 12.0, 12.0), item.check == 1);
+        }
+        ui::label(b, geom::rect(text_x, row.y, row.right() - text_x - 8.0, row.h), item.label, theme::FONT_SIZE, theme::text());
+        ui::zone(b, row, item.action, item.arg);
+        row_y += theme::MENU_ROW;
+    }
+}
+
+fn check_box(mut b : Browser, r : Rect, on : bool) -> unit {
+    if on {
+        b.canvas.fill(r, 3.0, theme::accent());
+        let col : Color = theme::text();
+        b.canvas.line(r.x + 2.5, r.center_y(), r.x + 5.0, r.bottom() - 3.0, 1.6, col);
+        b.canvas.line(r.x + 5.0, r.bottom() - 3.0, r.right() - 2.5, r.y + 3.0, 1.6, col);
+    } else {
+        b.canvas.stroke(r, 3.0, 1.2, color::faded(theme::icon(), 0.6));
+    }
+}

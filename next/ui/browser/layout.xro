@@ -4,17 +4,21 @@
 // always agree.
 //
 //   ┌──────┬────────────────────────────────────────────┐
-//   │ ● ● ●│  ‹  ›  ⟳   [ address ...................]  │  toolbar
+//   │ ● ● ●│  ‹  ›  ⟳   [ address ............ ⛨ ▤ ✎ ]  │  toolbar
 //   │      ├────────────────────────────────────────────┤
 //   │ (ic) │                                            │
 //   │ (ic) │             web content                    │
-//   │  +   │                                            │
+//   │  +   │             (or a LumiWeb screen)          │
 //   │      │                                            │
-//   │  ⚙   │                                            │
+//   │  ⇩   │                                            │
+//   │  ☰   │                                            │
 //   └──────┴────────────────────────────────────────────┘
-//    sidebar: tabs as icons only
+//    sidebar (browser/sidebar.xro): its rows and tiles are ui zones, not part of
+//    this layout; `left` is where the toolbar and the page start.
 //
-// TODO(ui): this is the provisional layout — details still to be agreed.
+// The three buttons at the end of the address bar: site settings (shield),
+// reader mode and notes. They are drawn as ui zones too; the layout only says
+// where they are, because the panels they open hang under them.
 
 use import gfx::geom;
 use import gfx::geom::Rect;
@@ -27,15 +31,13 @@ public enum Hit {
     Close,
     Minimize,
     Maximize,
-    Tab(usize),
-    TabClose(usize),
-    NewTab,
-    Settings,
     Back,
     Forward,
     Reload,
     Address,
     Content,
+    // A ui zone (browser/ui.xro) is on top: b.hot_action / b.hot_arg say which.
+    Zone,
     // Empty chrome: dragging moves the window.
     Drag,
     // Window edge (window::EDGE_*): dragging resizes.
@@ -45,80 +47,78 @@ public enum Hit {
 public struct Layout {
     public width : f32,
     public height : f32,
-    public tab_count : usize,
-    public sidebar : Rect,
+    // Where the toolbar and the page start (the collapsed or pinned sidebar).
+    public left : f32,
     public toolbar : Rect,
     public content : Rect,
     public close : Rect,
     public minimize : Rect,
     public maximize : Rect,
-    public new_tab : Rect,
-    public settings : Rect,
     public back : Rect,
     public forward : Rect,
     public reload : Rect,
     public address : Rect,
+    // Where the typed text goes: the address bar without its buttons.
+    public address_text : Rect,
+    public login_button : Rect,       // only drawn when the site has saved logins
+    public site_button : Rect,
+    public reader_button : Rect,
+    public notes_button : Rect,
 }
 
-const WINDOW_BUTTON : f32 = 12.0;
-const TABS_TOP : f32 = 48.0;
+const WINDOW_BUTTON : f32 = 10.0;
+const BAR_BUTTON : f32 = 24.0;
 
-public fn compute(width : f32, height : f32, tab_count : usize) -> Layout {
-    let sidebar : Rect = geom::rect(0.0, 0.0, theme::SIDEBAR_WIDTH, height);
-    let toolbar : Rect = geom::rect(theme::SIDEBAR_WIDTH, 0.0, width - theme::SIDEBAR_WIDTH, theme::TOOLBAR_HEIGHT);
+// `key`: the page's site has saved logins, so the address bar gets the key button.
+public fn compute(width : f32, height : f32, left : f32, key : bool) -> Layout {
+    let toolbar : Rect = geom::rect(left, 0.0, width - left, theme::TOOLBAR_HEIGHT);
     let content : Rect = geom::rect(
-        theme::SIDEBAR_WIDTH,
+        left,
         theme::TOOLBAR_HEIGHT,
-        geom::max_f(width - theme::SIDEBAR_WIDTH - theme::CONTENT_MARGIN, 1.0),
+        geom::max_f(width - left - theme::CONTENT_MARGIN, 1.0),
         geom::max_f(height - theme::TOOLBAR_HEIGHT - theme::CONTENT_MARGIN, 1.0));
 
-    // Window buttons in a row at the top of the sidebar, vertically centred on the toolbar.
+    // Window buttons in a row at the top of the collapsed sidebar, centred on the toolbar.
     let button_y : f32 = (theme::TOOLBAR_HEIGHT - WINDOW_BUTTON) / 2.0;
     let gap : f32 = (theme::SIDEBAR_WIDTH - 3.0 * WINDOW_BUTTON) / 4.0;
 
-    let tile_x : f32 = (theme::SIDEBAR_WIDTH - theme::TAB_SIZE) / 2.0;
-    let new_tab_y : f32 = TABS_TOP + tab_count as f32 * (theme::TAB_SIZE + theme::TAB_GAP);
-
     let button_top : f32 = (theme::TOOLBAR_HEIGHT - theme::BUTTON_SIZE) / 2.0;
-    let back : Rect = geom::rect(toolbar.x + 6.0, button_top, theme::BUTTON_SIZE, theme::BUTTON_SIZE);
+    let back : Rect = geom::rect(toolbar.x + 4.0, button_top, theme::BUTTON_SIZE, theme::BUTTON_SIZE);
     let forward : Rect = back.offset(theme::BUTTON_SIZE + 2.0, 0.0);
     let reload : Rect = forward.offset(theme::BUTTON_SIZE + 2.0, 0.0);
-    let address_x : f32 = reload.right() + 10.0;
+    let address_x : f32 = reload.right() + 8.0;
     let address : Rect = geom::rect(address_x, (theme::TOOLBAR_HEIGHT - theme::URLBAR_HEIGHT) / 2.0,
         geom::max_f(width - theme::CONTENT_MARGIN - address_x, 40.0), theme::URLBAR_HEIGHT);
+
+    let by : f32 = address.center_y() - BAR_BUTTON / 2.0;
+    let notes_button : Rect = geom::rect(address.right() - 4.0 - BAR_BUTTON, by, BAR_BUTTON, BAR_BUTTON);
+    let reader_button : Rect = notes_button.offset(-(BAR_BUTTON + 2.0), 0.0);
+    let site_button : Rect = reader_button.offset(-(BAR_BUTTON + 2.0), 0.0);
+    let login_button : Rect = site_button.offset(-(BAR_BUTTON + 2.0), 0.0);
+    let text_end : f32 = if key { login_button.x } else { site_button.x };
 
     Layout {
         width,
         height,
-        tab_count,
-        sidebar,
+        left,
         toolbar,
         content,
         close: geom::rect(gap, button_y, WINDOW_BUTTON, WINDOW_BUTTON),
         minimize: geom::rect(gap * 2.0 + WINDOW_BUTTON, button_y, WINDOW_BUTTON, WINDOW_BUTTON),
         maximize: geom::rect(gap * 3.0 + WINDOW_BUTTON * 2.0, button_y, WINDOW_BUTTON, WINDOW_BUTTON),
-        new_tab: geom::rect(tile_x, new_tab_y, theme::TAB_SIZE, theme::TAB_SIZE),
-        settings: geom::rect(tile_x, height - theme::TAB_SIZE - 12.0, theme::TAB_SIZE, theme::TAB_SIZE),
         back,
         forward,
         reload,
         address,
+        address_text: geom::rect(address.x, address.y, geom::max_f(text_end - address.x - 4.0, 20.0), address.h),
+        login_button,
+        site_button,
+        reader_button,
+        notes_button,
     }
 }
 
 impl Layout {
-    public fn tab(self, index : usize) -> Rect = geom::rect(
-        (theme::SIDEBAR_WIDTH - theme::TAB_SIZE) / 2.0,
-        TABS_TOP + index as f32 * (theme::TAB_SIZE + theme::TAB_GAP),
-        theme::TAB_SIZE,
-        theme::TAB_SIZE);
-
-    // The small close badge in the tab tile's top-right corner (visible on hover).
-    public fn tab_close(self, index : usize) -> Rect {
-        let tile : Rect = self.tab(index);
-        geom::rect(tile.right() - 13.0, tile.y - 3.0, 16.0, 16.0)
-    }
-
     // Physical size of the content area: what the engine renders.
     public fn content_width_px(self, scale : f32) -> u32 = (self.content.w * scale + 0.5) as u32;
     public fn content_height_px(self, scale : f32) -> u32 = (self.content.h * scale + 0.5) as u32;
@@ -133,12 +133,6 @@ impl Layout {
         if self.close.inset(-4.0).contains(x, y) { return Hit::Close; }
         if self.minimize.inset(-4.0).contains(x, y) { return Hit::Minimize; }
         if self.maximize.inset(-4.0).contains(x, y) { return Hit::Maximize; }
-        for i in 0..self.tab_count {
-            if self.tab_close(i).contains(x, y) { return Hit::TabClose(i); }
-            if self.tab(i).contains(x, y) { return Hit::Tab(i); }
-        }
-        if self.new_tab.contains(x, y) { return Hit::NewTab; }
-        if self.settings.contains(x, y) { return Hit::Settings; }
         if self.back.contains(x, y) { return Hit::Back; }
         if self.forward.contains(x, y) { return Hit::Forward; }
         if self.reload.contains(x, y) { return Hit::Reload; }

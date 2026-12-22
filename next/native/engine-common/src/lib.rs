@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::ffi::{c_char, CString};
 use std::rc::Rc;
 
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 3;
 
 /// Colour schemes (`LW_COLOR_SCHEME_*`).
 pub mod color_scheme {
@@ -34,6 +34,18 @@ pub mod kind {
     pub const CRASHED: i32 = 12;
     pub const STATUS_TEXT: i32 = 13;
     pub const SCRIPT_RESULT: i32 = 14;
+    pub const PERMISSION_REQUEST: i32 = 15;
+    pub const DOWNLOAD_REQUESTED: i32 = 16;
+    pub const BLOCKED_COUNT: i32 = 17;
+    pub const LOGIN_SUBMITTED: i32 = 18;
+}
+
+/// Per-site setting values (`LW_SITE_*`).
+pub mod site {
+    pub const DEFAULT: i32 = 0;
+    pub const ALLOW: i32 = 1;
+    pub const BLOCK: i32 = 2;
+    pub const ASK: i32 = 3;
 }
 
 /// Key codes and modifier bits shared with lumigfx.
@@ -87,6 +99,13 @@ impl Events {
         // Many FRAME_READY in a row are one: the UI paints once anyway.
         if kind == kind::FRAME_READY && queue.iter().any(|e| e.kind == kind && e.view == view) {
             return;
+        }
+        // A counter only needs its latest value.
+        if kind == kind::BLOCKED_COUNT {
+            if let Some(queued) = queue.iter_mut().find(|e| e.kind == kind && e.view == view) {
+                queued.value = value;
+                return;
+            }
         }
         queue.push_back(Event { kind, view, text, value });
     }
@@ -169,6 +188,24 @@ pub trait Engine: Sized + 'static {
     fn title(&self, view: u32) -> String;
     fn can_go_back(&self, view: u32) -> bool;
     fn can_go_forward(&self, view: u32) -> bool;
+
+    /// One of `site::*` for `key` on `domain` ("" = all sites); see lumi_engine.h.
+    fn set_site_setting(&mut self, _domain: &str, _key: &str, _value: i32) {}
+    /// Answer to a `kind::PERMISSION_REQUEST`.
+    fn permission_reply(&mut self, _view: u32, _request: u32, _allow: bool) {}
+    fn blocked_count(&self, _view: u32) -> u32 { 0 }
+
+    // Site data (ABI 2): see lumi_engine.h, "site data".
+    fn site_data(&self) -> String { String::new() }
+    fn clear_site_data(&mut self, _site: &str, _types: u32) {}
+    fn cookies(&self, _site: &str) -> String { String::new() }
+    fn limit_cookies(&mut self, _site: &str, _max_seconds: i64) -> u32 { 0 }
+
+    // --- ABI 3: password manager ---
+    /// Fills a saved login into the view's page (only if it is still on the origin the
+    /// page had when this was called). Returns the eval id (its result arrives as a
+    /// SCRIPT_RESULT event: "ok", "origin" or "none"), 0 if nothing was run.
+    fn fill_login(&mut self, _view: u32, _user: &str, _password: &str) -> u32 { 0 }
 }
 
 /// State kept by the generated exports.
@@ -391,6 +428,49 @@ macro_rules! export_engine {
             pub extern "C" fn lw_view_can_go_back(view: u32) -> u32 { with(|e| e.can_go_back(view) as u32) }
             #[no_mangle]
             pub extern "C" fn lw_view_can_go_forward(view: u32) -> u32 { with(|e| e.can_go_forward(view) as u32) }
+
+            #[no_mangle]
+            pub unsafe extern "C" fn lw_engine_set_site_setting(
+                domain: *const u8, domain_len: usize, key: *const u8, key_len: usize, value: i32,
+            ) {
+                let domain = unsafe { text_arg(domain, domain_len) }.to_string();
+                let key = unsafe { text_arg(key, key_len) }.to_string();
+                with(|e| e.set_site_setting(&domain, &key, value))
+            }
+            #[no_mangle]
+            pub extern "C" fn lw_view_permission_reply(view: u32, request: u32, allow: u32) {
+                with(|e| e.permission_reply(view, request, allow != 0))
+            }
+            #[no_mangle]
+            pub extern "C" fn lw_view_blocked_count(view: u32) -> u32 { with(|e| e.blocked_count(view)) }
+
+            #[no_mangle]
+            pub extern "C" fn lw_engine_site_data() -> *const c_char { give(|e| e.site_data()) }
+
+            #[no_mangle]
+            pub unsafe extern "C" fn lw_engine_clear_site_data(site: *const u8, len: usize, types: u32) {
+                let site = $crate::text_arg(site, len).to_string();
+                with(|e| e.clear_site_data(&site, types))
+            }
+
+            #[no_mangle]
+            pub unsafe extern "C" fn lw_engine_cookies(site: *const u8, len: usize) -> *const c_char {
+                let site = $crate::text_arg(site, len).to_string();
+                give(|e| e.cookies(&site))
+            }
+
+            #[no_mangle]
+            pub unsafe extern "C" fn lw_engine_limit_cookies(site: *const u8, len: usize, max_seconds: i64) -> u32 {
+                let site = $crate::text_arg(site, len).to_string();
+                with(|e| e.limit_cookies(&site, max_seconds))
+            }
+
+            #[no_mangle]
+            pub unsafe extern "C" fn lw_view_fill_login(view: u32, user: *const u8, user_len: usize, password: *const u8, password_len: usize) -> u32 {
+                let user = $crate::text_arg(user, user_len).to_string();
+                let password = $crate::text_arg(password, password_len).to_string();
+                with(|e| e.fill_login(view, &user, &password))
+            }
 
             #[no_mangle]
             pub extern "C" fn lw_event_next() -> i32 {

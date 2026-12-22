@@ -50,3 +50,18 @@ public extern fn lw_event_next() -> i32;
 public extern fn lw_event_view() -> u32;
 public extern fn lw_event_text() -> str;
 public extern fn lw_event_value() -> f32;
+
+// Per-site settings (LW_SITE_*: 0 default, 1 allow, 2 block, 3 ask) and their prompts.
+public extern fn lw_engine_set_site_setting(domain : str, domain_len : usize, key : str, key_len : usize, value : i32) -> unit;
+public extern fn lw_view_permission_reply(view : u32, request : u32, allow : u32) -> unit;
+public extern fn lw_view_blocked_count(view : u32) -> u32;
+
+// Site data (LW_DATA_*: 1 cookies, 2 localStorage, 4 sessionStorage); texts are
+// tab-separated lines, valid until the next call.
+public extern fn lw_engine_site_data() -> str;
+public extern fn lw_engine_clear_site_data(site : str, site_len : usize, types : u32) -> unit;
+public extern fn lw_engine_cookies(site : str, site_len : usize) -> str;
+public extern fn lw_engine_limit_cookies(site : str, site_len : usize, max_seconds : i64) -> u32;
+
+// ABI 3: fills a saved login into the page (see lumi_engine.h).
+public extern fn lw_view_fill_login(view : u32, user : str, user_len : usize, password : str, password_len : usize) -> u32;

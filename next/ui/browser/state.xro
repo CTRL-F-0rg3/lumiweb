@@ -2,10 +2,14 @@
 //
 // Input handling (browser::input) and drawing (browser::draw) work on this struct;
 // keeping the actions here means every way of doing something (click, shortcut,
-// page request) goes through the same code.
+// gesture, page request) goes through the same code. Larger features keep their
+// data in a field of their own and their code in their module (history,
+// downloads, sites, notes, reader, keys, sidebar, tree…).
 
 use import std::env;
 use import gfx::canvas::Canvas;
+use import gfx::geom;
+use import gfx::geom::Rect;
 use import gfx::text;
 use import gfx::text::Font;
 use import gfx::texture;
@@ -13,15 +17,56 @@ use import gfx::texture::Texture;
 use import gfx::window;
 use import gfx::window::Window;
 use crate::browser::address;
+use crate::browser::db;
+use crate::browser::cookies;
+use crate::browser::cookies::Cookies;
+use crate::browser::passwords;
+use crate::browser::perf;
+use crate::browser::smooth;
+use crate::browser::smooth::Smooth;
+use crate::browser::perf::Perf;
+use crate::browser::passwords::Passwords;
+use crate::browser::downloads;
+use crate::browser::downloads::Downloads;
+use crate::browser::history;
+use crate::browser::history::HistoryScreen;
+use crate::browser::keys;
+use crate::browser::keys::Keys;
 use crate::browser::layout;
 use crate::browser::layout::Hit;
 use crate::browser::layout::Layout;
+use crate::browser::menu;
+use crate::browser::menu::Menu;
+use crate::browser::notes;
+use crate::browser::notes::Notes;
+use crate::browser::power;
+use crate::browser::power::Power;
+use crate::browser::prompt;
+use crate::browser::prompt::Prompt;
+use crate::browser::reader;
+use crate::browser::reader::Reader;
+use crate::browser::screens;
+use crate::browser::sessions;
+use crate::browser::sessions::Sessions;
+use crate::browser::sidebar;
+use crate::browser::sidebar::Sidebar;
+use crate::browser::sites;
+use crate::browser::sites::Sites;
+use crate::browser::strings;
 use crate::browser::tab;
 use crate::browser::tab::Tab;
 use crate::browser::text_field;
 use crate::browser::text_field::TextField;
+use crate::browser::tree;
+use crate::browser::tree::Group;
+use crate::browser::ui::Zone;
 use crate::browser::web;
 use crate::browser::web::Pixels;
+
+// How long a toast message stays (seconds).
+const TOAST_SECONDS : f64 = 3.5;
+// Closed tabs remembered for "reopen".
+const CLOSED_KEEP : usize = 30;
 
 public struct Browser {
     public window : Window,
@@ -29,15 +74,26 @@ public struct Browser {
     public canvas : Canvas,
     public engine_name : str,
     // Never empty while the browser runs: closing the last tab opens a blank one.
+    // Order is the tree order (browser/tree.xro): a tab's subtree follows it.
     public tabs : [Tab],
+    public groups : [Group],
     public active : usize,
+    // The last id given to a tab or group.
+    public next_id : u64,
     public address : TextField,
+    // The search box of the screen being shown (history, notes).
+    public query : TextField,
     // The active tab's last frame on the GPU.
     public content : Texture,
     public has_content : bool,
     public mouse_x : f32,
     public mouse_y : f32,
+    // What the layout has under the mouse (window buttons, toolbar, page…).
     public hovered : Hit,
+    // The ui zones of the last frame (browser/ui.xro) and the one under the mouse.
+    public zones : [Zone],
+    public hot_action : i32,
+    public hot_arg : i64,
     // A mouse button went down on the page: moves and the release go to the page
     // even outside it (dragging a selection, a scrollbar…).
     public pressed_on_page : bool,
@@ -46,11 +102,50 @@ public struct Browser {
     public running : bool,
     // Something changed: draw a new frame.
     public dirty : bool,
+    // The engine has a new frame of the active page, not yet fetched (show_frame).
+    public page_frame_pending : bool,
+    // Mouse-wheel scrolling still to hand out (browser/smooth.xro).
+    public smooth : Smooth,
+    // LUMIWEB_PERF=1 timings (browser/perf.xro).
+    public perf : Perf,
+    public sidebar : Sidebar,
+    public menu : Menu,
+    public prompt : Prompt,
+    // A tooltip asked for while drawing (cleared every frame).
+    public tip_text : str,
+    public tip_anchor : Rect,
+    // A short message at the bottom of the window, until `toast_until`.
+    public toast : str,
+    public toast_until : f64,
+    // URLs of closed tabs, newest last.
+    public closed : [str],
+    // Features (one module each).
+    public history : HistoryScreen,
+    public downloads : Downloads,
+    public sites : Sites,
+    public notes : Notes,
+    public reader : Reader,
+    public keys : Keys,
+    public sessions : Sessions,
+    public cookies : Cookies,
+    public passwords : Passwords,
+    public power : Power,
+    // Scrolling of LumiWeb's screens (browser/screens.xro).
+    public screen_scroll : f32,
+    public screen_content_h : f32,
     // Film controls (browser/video.xro): shown until this time, what is being dragged
     // (video::DRAG_*), and the volume to restore when unmuting.
     public video_controls_until : f64,
     public video_drag : i32,
     public video_unmute_volume : f64,
+    // The updater (browser/update.xro): its state (update::IDLE…), its latest message,
+    // its change counter, whether the user started the running install (only then are
+    // failures shown), and when GitHub was last asked.
+    public update_state : u32,
+    public update_message : str,
+    public update_changes : u32,
+    public update_asked : bool,
+    public update_checked_at : f64,
 }
 
 public fn new(win : Window, engine_name : str) -> Browser ! str {
@@ -59,38 +154,95 @@ public fn new(win : Window, engine_name : str) -> Browser ! str {
     font.add_fallback("Noto Sans");
     font.add_fallback("Noto Sans CJK JP");
     canvas.add_font(font);           // index theme::FONT_UI
-    Browser {
+    let mut b : Browser = Browser {
         window: win,
         canvas,
         engine_name,
         tabs: [],
+        groups: [],
         active: 0,
+        next_id: 0,
         address: text_field::new(),
+        query: text_field::new(),
         content: Texture { handle: 0, width: 0, height: 0 },
         has_content: false,
         mouse_x: 0.0,
         mouse_y: 0.0,
         hovered: Hit::Nothing,
+        zones: [],
+        hot_action: 0,
+        hot_arg: 0,
         pressed_on_page: false,
         status: "",
         running: true,
         dirty: true,
+        page_frame_pending: false,
+        smooth: smooth::new(),
+        perf: perf::new(),
+        sidebar: sidebar::new(),
+        menu: menu::new(),
+        prompt: prompt::new(),
+        tip_text: "",
+        tip_anchor: geom::rect(0.0, 0.0, 0.0, 0.0),
+        toast: "",
+        toast_until: 0.0,
+        closed: [],
+        history: history::new(),
+        downloads: downloads::new(),
+        sites: sites::new(),
+        notes: notes::new(),
+        reader: reader::new(),
+        keys: keys::new(),
+        sessions: sessions::new(),
+        cookies: cookies::new(),
+        passwords: passwords::new(),
+        power: power::new(),
+        screen_scroll: 0.0,
+        screen_content_h: 0.0,
         video_controls_until: 0.0,
         video_drag: 0,
         video_unmute_volume: 100.0,
-    }
+        update_state: 0,
+        update_message: "",
+        update_changes: 0,
+        update_asked: false,
+        update_checked_at: -1.0,
+    };
+    keys::load(b);
+    sessions::load(b);
+    cookies::load(b);
+    power::load(b);
+    passwords::load(b);
+    b
 }
 
-// Where the engine keeps cookies and storage.
+// Where the engine keeps cookies and storage, and lumicore its database.
+// LUMIWEB_PROFILE=dir uses another one (tests, a second profile).
 public fn profile_dir() -> str {
+    let chosen : str = env::var("LUMIWEB_PROFILE") ?? "";
+    if chosen.len() > 0 {
+        return chosen;
+    }
     let home : str = env::var("HOME") ?? "/tmp";
     f"{home}/.local/share/lumiweb/next-profile"
 }
 
 impl Browser {
-    public fn layout(self) -> Layout = layout::compute(self.window.width(), self.window.height(), self.tabs.len());
+    public fn layout(self) -> Layout = layout::compute(self.window.width(), self.window.height(),
+        sidebar::content_left(self.sidebar.pinned), self.tabs.len() > 0 and self.tabs[self.active].logins > 0);
+
+    // Where pages and screens are drawn.
+    public fn content_rect(self) -> Rect = self.layout().content;
+
+    public fn new_id(mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
 
     public fn tab_for_view(self, view : u32) -> usize? {
+        if view == 0 {
+            return none;
+        }
         for i in 0..self.tabs.len() {
             if self.tabs[i].view == view {
                 return some(i);
@@ -103,19 +255,40 @@ impl Browser {
 
     // --- tabs ----------------------------------------------------------------------
 
-    // Opens a tab and switches to it. An empty `url` gives the start screen with the
-    // address bar focused.
-    public fn open_tab(mut self, url : str) -> unit {
+    // A new engine view at the content size; 0 if the engine could not make one.
+    fn new_view(self) -> u32 {
         let lay : Layout = self.layout();
         let scale : f32 = self.window.scale();
-        let w : u32 = lay.content_width_px(scale);
-        let h : u32 = lay.content_height_px(scale);
-        let view : u32 = web::create_view(w, h, scale) catch {
+        let view : u32 = web::create_view(lay.content_width_px(scale), lay.content_height_px(scale), scale) catch {
             print("lumiweb: the engine could not open a tab");
-            return;
+            return 0;
         };
-        self.tabs.push(tab::new(view, w, h));
-        self.activate(self.tabs.len() - 1);
+        view
+    }
+
+    fn make_tab(mut self, view : u32) -> Tab {
+        let lay : Layout = self.layout();
+        let scale : f32 = self.window.scale();
+        let w : u32 = if view == 0 { 0 } else { lay.content_width_px(scale) };
+        let h : u32 = if view == 0 { 0 } else { lay.content_height_px(scale) };
+        let id : u64 = self.new_id();
+        let mut t : Tab = tab::new(id, view, w, h);
+        t.last_active = window::time();
+        t
+    }
+
+    // Opens a top-level tab at the end and switches to it. An empty `url` gives the
+    // start screen with the address bar focused; a lumi:// address opens a screen.
+    public fn open_tab(mut self, url : str) -> unit {
+        let screen : bool = screens::is_screen_url(url);
+        let view : u32 = if screen { 0 } else { self.new_view() };
+        if view == 0 and not screen {
+            return;
+        }
+        let t : Tab = self.make_tab(view);
+        self.tabs.push(t);
+        let i : usize = self.tabs.len() - 1;
+        self.activate(i);
         if url.len() > 0 {
             self.load(url);
         } else {
@@ -124,19 +297,56 @@ impl Browser {
         }
     }
 
-    // Shows a view the engine created by itself (a popup, a link with target=_blank).
+    // Opens `url` in a new tab under tab `parent` in the tree, and switches to it.
+    public fn open_child_tab(mut self, parent : usize, url : str) -> unit {
+        if parent >= self.tabs.len() {
+            self.open_tab(url);
+            return;
+        }
+        let screen : bool = screens::is_screen_url(url);
+        let view : u32 = if screen { 0 } else { self.new_view() };
+        if view == 0 and not screen {
+            return;
+        }
+        let t : Tab = self.make_tab(view);
+        let i : usize = tree::insert_child(self, t, parent);
+        self.activate(i);
+        if url.len() > 0 {
+            self.load(url);
+        }
+    }
+
+    // Shows a view the engine created by itself (a popup, a link with target=_blank):
+    // a child of the active tab.
     public fn adopt_view(mut self, view : u32, url : str) -> unit {
-        let mut t : Tab = tab::new(view, 0, 0);
+        let mut t : Tab = self.make_tab(view);
+        t.view_width = 0;
+        t.view_height = 0;
         t.url = url;
-        self.tabs.push(t);
-        self.activate(self.tabs.len() - 1);
+        if self.tabs.len() == 0 {
+            self.tabs.push(t);
+            self.activate(0);
+            return;
+        }
+        let parent : usize = self.active;
+        let i : usize = tree::insert_child(self, t, parent);
+        self.activate(i);
     }
 
     public fn close_tab(mut self, index : usize) -> unit {
         if index >= self.tabs.len() {
             return;
         }
-        web::destroy_view(self.tabs[index].view);
+        if index == self.active {
+            notes::cancel_pick(self);
+            self.close_overlays();
+        }
+        let t : Tab = self.tabs[index];
+        if t.url.len() > 0 {
+            self.remember_closed(t.url);
+        }
+        tree::on_close(self, index);
+        web::destroy_view(t.view);
         self.tabs[index].drop_favicon();
         self.tabs[index].close_video();
         // Remove by rebuilding the list (lists have no `remove` yet).
@@ -147,16 +357,40 @@ impl Browser {
             }
         }
         self.tabs = kept;
+        tree::prune_groups(self);
         if self.tabs.len() == 0 {
             self.has_content = false;
+            self.active = 0;
             self.open_tab("");
             return;
         }
+        // Closing the active tab moves to the tab below it, else the one above.
         let next : usize = if self.active > index { self.active - 1 }
             elif self.active == index and index >= self.tabs.len() { self.tabs.len() - 1 }
             else { self.active };
         self.active = next;
         self.activate(next);
+    }
+
+    fn remember_closed(mut self, url : str) -> unit {
+        if self.closed.len() >= CLOSED_KEEP {
+            let mut kept : [str] = [];
+            for i in 1..self.closed.len() {
+                kept.push(self.closed[i]);
+            }
+            self.closed = kept;
+        }
+        self.closed.push(url);
+    }
+
+    public fn reopen_tab(mut self) -> unit {
+        if self.closed.len() == 0 {
+            self.show_toast("Nie ma zamkniętych kart do przywrócenia.");
+            return;
+        }
+        let url : str = self.closed[self.closed.len() - 1];
+        self.closed.pop();
+        self.open_tab(url);
     }
 
     public fn close_active_tab(mut self) -> unit {
@@ -168,8 +402,19 @@ impl Browser {
         if index >= self.tabs.len() {
             return;
         }
+        let now : f64 = window::time();
+        if index != self.active and self.active < self.tabs.len() {
+            notes::cancel_pick(self);
+            self.close_overlays();
+            self.tabs[self.active].last_active = now;
+        }
+        self.tabs[index].last_active = now;
+        if self.tabs[index].asleep {
+            self.wake_tab(index);
+        }
         for i in 0..self.tabs.len() {
-            web::set_visible(self.tabs[i].view, i == index);
+            let show : bool = i == index and self.tabs[i].is_web();
+            web::set_visible(self.tabs[i].view, show);
         }
         self.active = index;
         self.has_content = false;
@@ -177,9 +422,60 @@ impl Browser {
         self.show_frame(true);
         let t : Tab = self.tabs[index];
         self.address.blur();
+        self.query.blur();
         self.address.set_text(address::display(t.url));
         self.update_title();
+        if not t.is_web() {
+            self.screen_scroll = 0.0;
+            screens::refresh(self, t.page);
+        } else {
+            notes::refresh_page(self, false);
+        }
         self.dirty = true;
+    }
+
+    // Gives a sleeping tab a new engine view and loads its page again; the scroll
+    // position is restored when it has loaded (input.xro, LOAD_FINISHED).
+    fn wake_tab(mut self, i : usize) -> unit {
+        let view : u32 = self.new_view();
+        if view == 0 {
+            return;
+        }
+        let lay : Layout = self.layout();
+        let scale : f32 = self.window.scale();
+        self.tabs[i].view = view;
+        self.tabs[i].view_width = lay.content_width_px(scale);
+        self.tabs[i].view_height = lay.content_height_px(scale);
+        self.tabs[i].asleep = false;
+        self.tabs[i].restore_scroll = self.tabs[i].scroll;
+        let zoom : f32 = self.tabs[i].zoom;
+        if zoom != 1.0 {
+            web::set_zoom(view, zoom);
+        }
+        let url : str = self.tabs[i].url;
+        web::load(view, url);
+    }
+
+    // Puts `tabs` and `groups` (a restored session) in place of all open tabs.
+    public fn replace_tabs(mut self, own tabs : [Tab], own groups : [Group], active : usize) -> unit {
+        notes::cancel_pick(self);
+        self.close_overlays();
+        for i in 0..self.tabs.len() {
+            web::destroy_view(self.tabs[i].view);
+            self.tabs[i].drop_favicon();
+            self.tabs[i].close_video();
+        }
+        self.tabs = tabs;
+        self.groups = groups;
+        self.has_content = false;
+        if self.tabs.len() == 0 {
+            self.active = 0;
+            self.open_tab("");
+            return;
+        }
+        let target : usize = if active < self.tabs.len() { active } else { 0 };
+        self.active = target;
+        self.activate(target);
     }
 
     public fn next_tab(mut self, step : i32) -> unit {
@@ -190,11 +486,43 @@ impl Browser {
 
     // --- navigation ------------------------------------------------------------------
 
-    // Loads what the user typed (a URL or a search) in the active tab.
+    // Loads what the user typed (a URL, a search or a lumi:// screen) in the active tab.
     public fn load(mut self, input : str) -> unit {
         let url : str = address::from_input(input);
-        let view : u32 = self.active_view();
-        self.tabs[self.active].url = url;
+        let i : usize = self.active;
+        if screens::is_screen_url(url) {
+            let page : i32 = screens::page_for_url(url);
+            if page == tab::PAGE_WEB {
+                self.show_toast(f"LumiWeb nie ma strony {url}");
+                let shown : str = self.tabs[i].url;
+                self.address.set_text(address::display(shown));
+                self.address.blur();
+                return;
+            }
+            screens::show_in(self, i, page);
+            return;
+        }
+        if not self.tabs[i].is_web() {
+            // A screen tab becomes a web page again; it gets a view if it never had one.
+            self.tabs[i].page = tab::PAGE_WEB;
+            self.tabs[i].title = "";
+            if self.tabs[i].view == 0 {
+                let view : u32 = self.new_view();
+                if view == 0 {
+                    return;
+                }
+                let lay : Layout = self.layout();
+                let scale : f32 = self.window.scale();
+                self.tabs[i].view = view;
+                self.tabs[i].view_width = lay.content_width_px(scale);
+                self.tabs[i].view_height = lay.content_height_px(scale);
+            }
+            let shown : u32 = self.tabs[i].view;
+            web::set_visible(shown, true);
+            self.has_content = false;
+        }
+        let view : u32 = self.tabs[i].view;
+        self.tabs[i].url = url;
         self.address.blur();
         self.address.set_text(address::display(url));
         web::load(view, url);
@@ -202,21 +530,99 @@ impl Browser {
         self.dirty = true;
     }
 
-    public fn go_back(mut self) -> unit { web::go_back(self.active_view()); }
+    // A screen tab that still has its web page goes back to it.
+    fn leave_screen(mut self) -> bool {
+        let i : usize = self.active;
+        let t : Tab = self.tabs[i];
+        if t.is_web() or t.view == 0 {
+            return false;
+        }
+        self.tabs[i].page = tab::PAGE_WEB;
+        self.tabs[i].url = web::url(t.view);
+        self.tabs[i].title = web::title(t.view);
+        self.activate(i);
+        true
+    }
+
+    public fn go_back(mut self) -> unit {
+        if self.leave_screen() {
+            return;
+        }
+        if self.tabs[self.active].reader {
+            reader::toggle(self);
+            return;
+        }
+        web::go_back(self.active_view());
+    }
+
     public fn go_forward(mut self) -> unit { web::go_forward(self.active_view()); }
 
     public fn reload(mut self) -> unit {
         let t : Tab = self.tabs[self.active];
-        if t.loading {
+        if not t.is_web() {
+            screens::refresh(self, t.page);
+        } elif t.loading {
             web::stop(t.view);
         } else {
             web::reload(t.view);
         }
     }
 
+    // Reloads every tab showing `domain` or one of its subdomains (its settings changed).
+    public fn reload_tabs_of(mut self, domain : str) -> unit {
+        let dotted : str = f".{domain}";
+        for i in 0..self.tabs.len() {
+            let t : Tab = self.tabs[i];
+            if not t.is_web() or t.url.len() == 0 {
+                continue;
+            }
+            let d : str = db::domain(t.url);
+            if d == domain or strings::ends_with(d, dotted) {
+                web::reload(t.view);
+            }
+        }
+    }
+
+    // `step` 0 = back to 100 %.
+    public fn zoom_by(mut self, step : f32) -> unit {
+        let i : usize = self.active;
+        if not self.tabs[i].is_web() {
+            return;
+        }
+        let z : f32 = if step == 0.0 { 1.0 } else { geom::clamp_f(self.tabs[i].zoom + step, 0.3, 3.0) };
+        self.tabs[i].zoom = z;
+        web::set_zoom(self.tabs[i].view, z);
+        self.show_toast(f"Powiększenie: {(z * 100.0 + 0.5) as i32} %");
+    }
+
     public fn focus_address(mut self) -> unit {
+        self.query.blur();
         self.address.focus();
         web::set_focused(self.active_view(), false);
+        self.dirty = true;
+    }
+
+    // Focuses the search box of the screen being shown.
+    public fn focus_query(mut self) -> unit {
+        self.address.blur();
+        let url : str = self.tabs[self.active].url;
+        self.address.set_text(address::display(url));
+        self.query.focus();
+        web::set_focused(self.active_view(), false);
+        self.dirty = true;
+    }
+
+    // Closes the menu and the popover panels (not dialogs, which need an answer).
+    public fn close_overlays(mut self) -> unit {
+        menu::close(self);
+        self.sites.panel_open = false;
+        self.notes.panel_open = false;
+        self.dirty = true;
+    }
+
+    public fn show_toast(mut self, message : str) -> unit {
+        self.toast = message;
+        self.toast_until = window::time() + TOAST_SECONDS;
         self.dirty = true;
     }
 
@@ -232,7 +638,7 @@ impl Browser {
         let w : u32 = lay.content_width_px(scale);
         let h : u32 = lay.content_height_px(scale);
         let t : Tab = self.tabs[self.active];
-        if t.view_width != w or t.view_height != h {
+        if t.view != 0 and (t.view_width != w or t.view_height != h) {
             web::resize(t.view, w, h, scale);
             self.tabs[self.active].view_width = w;
             self.tabs[self.active].view_height = h;
@@ -241,10 +647,22 @@ impl Browser {
 
     // Copies the active view's newest frame to the GPU. With `force`, the last frame
     // is taken even if the engine has nothing new (after switching tabs).
+    // The engine has a new frame of the active page: start rendering it (on the GPU,
+    // without waiting); show_frame fetches it when the window is drawn.
+    public fn paint_page(mut self) -> unit {
+        if web::paint(self.active_view()) {
+            self.page_frame_pending = true;
+            self.dirty = true;
+        }
+    }
+
+    // Fetches the active page's frame into the content texture. `force`: render it
+    // first (a tab was just switched to).
     public fn show_frame(mut self, force : bool) -> unit {
         let view : u32 = self.active_view();
-        if not web::paint(view) and not force {
-            return;
+        let started : f64 = window::time();
+        if force {
+            web::paint(view);
         }
         let frame : Pixels = web::pixels(view);
         if frame.address == 0 or frame.width == 0 or frame.height == 0 {
@@ -260,6 +678,7 @@ impl Browser {
             };
         }
         self.content.write(0, 0, frame.width, frame.height, frame.address, frame.stride);
+        self.perf.fetched_page(window::time() - started);
         self.has_content = true;
         self.dirty = true;
     }
@@ -273,6 +692,13 @@ impl Browser {
         }
     }
 
-    // Is the mouse over the page (where the engine should get the events)?
-    public fn mouse_on_page(self) -> bool = self.hovered == Hit::Content;
+    // Is the mouse over the page itself (where the engine should get the events)?
+    // Not when a screen, the reader or the start screen covers it.
+    public fn mouse_on_page(self) -> bool {
+        if self.hovered != Hit::Content {
+            return false;
+        }
+        let t : Tab = self.tabs[self.active];
+        t.is_web() and not t.reader and not t.is_blank()
+    }
 }
