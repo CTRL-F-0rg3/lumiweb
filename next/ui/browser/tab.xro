@@ -1,0 +1,112 @@
+// browser::tab — one open page.
+
+use import gfx::anim;
+use import gfx::anim::Anim;
+use import gfx::geom;
+use import gfx::geom::Rect;
+use import gfx::texture;
+use import gfx::texture::Texture;
+use crate::browser::player;
+use crate::browser::player::Player;
+use crate::browser::web;
+use crate::browser::web::Pixels;
+
+public struct Tab {
+    public view : u32,
+    public url : str,
+    public title : str,
+    public favicon : Texture,
+    public has_favicon : bool,
+    public loading : bool,
+    public progress : f32,
+    public can_go_back : bool,
+    public can_go_forward : bool,
+    // Size last given to the engine (physical px), to resize only when needed.
+    public view_width : u32,
+    public view_height : u32,
+    // 0..1, animated: hover highlight of the tab's icon tile.
+    public hover : Anim,
+    // A film LumiWeb plays itself over the page's player (see browser/video.xro).
+    public video : Player,
+    public has_video : bool,
+    public video_id : str,            // which film: YouTube's `v` parameter
+    public video_rect : Rect,         // the page's player, page coordinates (logical px)
+    public video_probe : u32,         // eval id of the pending player lookup, 0 = none
+    public video_probe_at : f64,      // when the last lookup was sent
+    public page_editing : bool,       // focus is in a text field of the page
+}
+
+public fn new(view : u32, width : u32, height : u32) -> Tab = Tab {
+    view,
+    url: "",
+    title: "",
+    favicon: Texture { handle: 0, width: 0, height: 0 },
+    has_favicon: false,
+    loading: false,
+    progress: 0.0,
+    can_go_back: false,
+    can_go_forward: false,
+    view_width: width,
+    view_height: height,
+    hover: anim::new(0.0, 22.0),
+    video: Player { handle: 0, frame: Texture { handle: 0, width: 0, height: 0 }, has_frame: false },
+    has_video: false,
+    video_id: "",
+    video_rect: geom::rect(0.0, 0.0, 0.0, 0.0),
+    video_probe: 0,
+    video_probe_at: 0.0,
+    page_editing: false,
+};
+
+impl Tab {
+    // A page with nothing loaded shows the start screen.
+    public fn is_blank(self) -> bool = self.url.len() == 0;
+
+    // Text for tooltips: the title, else the URL, else "Nowa karta".
+    public fn label(self) -> str = if self.title.len() > 0 { self.title } elif self.url.len() > 0 { self.url } else { "Nowa karta" };
+
+    // Copies the engine's favicon into a texture.
+    public fn update_favicon(mut self) -> unit {
+        let icon : Pixels = web::favicon(self.view);
+        if icon.address == 0 or icon.width == 0 or icon.height == 0 {
+            self.drop_favicon();
+            return;
+        }
+        if not self.has_favicon or self.favicon.width != icon.width or self.favicon.height != icon.height {
+            self.drop_favicon();
+            self.favicon = texture::create(icon.width, icon.height, texture::FORMAT_RGBA8) catch {
+                return;
+            };
+            self.has_favicon = true;
+        }
+        self.favicon.write(0, 0, icon.width, icon.height, icon.address, icon.stride);
+    }
+
+    // Plays `url` (film `id`) instead of the page's own player.
+    public fn start_video(mut self, url : str, id : str) -> unit {
+        self.close_video();
+        self.video = player::open(url) catch {
+            print(f"lumiweb: cannot play {url}");
+            return;
+        };
+        self.has_video = true;
+        self.video_id = id;
+        self.video_rect = geom::rect(0.0, 0.0, 0.0, 0.0);
+    }
+
+    public fn close_video(mut self) -> unit {
+        if self.has_video {
+            self.video.close();
+            self.has_video = false;
+        }
+        self.video_id = "";
+        self.video_probe = 0;
+    }
+
+    public fn drop_favicon(mut self) -> unit {
+        if self.has_favicon {
+            self.favicon.destroy();
+            self.has_favicon = false;
+        }
+    }
+}

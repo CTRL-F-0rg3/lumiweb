@@ -1,0 +1,52 @@
+// engine — raw bindings to a LumiWeb engine backend (servo, gecko or stub).
+//
+// The contract is next/native/engine-api/lumi_engine.h; read it for the details.
+// Which backend gets linked is decided by lib.link, written by next/build.sh.
+// Application code uses browser/web.xro, not these functions directly.
+
+public extern fn lw_engine_init(wake : usize, profile_dir : str, profile_dir_len : usize) -> u32;
+public extern fn lw_engine_spin() -> unit;
+public extern fn lw_engine_shutdown() -> unit;
+public extern fn lw_engine_name() -> str;
+public extern fn lw_engine_last_error() -> str;
+public extern fn lw_engine_set_color_scheme(scheme : u32) -> unit;
+
+public extern fn lw_view_create(width : u32, height : u32, scale : f32) -> u32;
+public extern fn lw_view_destroy(view : u32) -> unit;
+public extern fn lw_view_load(view : u32, url : str, url_len : usize) -> unit;
+public extern fn lw_view_reload(view : u32) -> unit;
+public extern fn lw_view_stop(view : u32) -> unit;
+public extern fn lw_view_go_back(view : u32) -> unit;
+public extern fn lw_view_go_forward(view : u32) -> unit;
+public extern fn lw_view_resize(view : u32, width : u32, height : u32, scale : f32) -> unit;
+public extern fn lw_view_set_visible(view : u32, visible : u32) -> unit;
+public extern fn lw_view_set_focused(view : u32, focused : u32) -> unit;
+public extern fn lw_view_set_zoom(view : u32, zoom : f32) -> unit;
+public extern fn lw_view_run_script(view : u32, script : str, script_len : usize) -> unit;
+public extern fn lw_view_eval(view : u32, script : str, script_len : usize) -> u32;
+
+public extern fn lw_view_mouse_move(view : u32, x : f32, y : f32) -> unit;
+public extern fn lw_view_mouse_button(view : u32, button : i32, pressed : u32, x : f32, y : f32) -> unit;
+public extern fn lw_view_mouse_leave(view : u32) -> unit;
+public extern fn lw_view_wheel(view : u32, dx : f32, dy : f32, x : f32, y : f32) -> unit;
+public extern fn lw_view_key(view : u32, key : i32, codepoint : u32, mods : u32, pressed : u32) -> unit;
+public extern fn lw_view_text(view : u32, text : str, text_len : usize) -> unit;
+
+public extern fn lw_view_paint(view : u32) -> u32;
+public extern fn lw_view_pixels(view : u32) -> usize;
+public extern fn lw_view_pixels_width(view : u32) -> u32;
+public extern fn lw_view_pixels_height(view : u32) -> u32;
+public extern fn lw_view_pixels_stride(view : u32) -> u32;
+public extern fn lw_view_favicon_pixels(view : u32) -> usize;
+public extern fn lw_view_favicon_width(view : u32) -> u32;
+public extern fn lw_view_favicon_height(view : u32) -> u32;
+
+public extern fn lw_view_url(view : u32) -> str;
+public extern fn lw_view_title(view : u32) -> str;
+public extern fn lw_view_can_go_back(view : u32) -> u32;
+public extern fn lw_view_can_go_forward(view : u32) -> u32;
+
+public extern fn lw_event_next() -> i32;
+public extern fn lw_event_view() -> u32;
+public extern fn lw_event_text() -> str;
+public extern fn lw_event_value() -> f32;

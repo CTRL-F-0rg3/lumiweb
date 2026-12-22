@@ -1,0 +1,167 @@
+// browser::layout — where every part of the chrome is, and what is under the mouse.
+//
+// Computed from the window size each time it is needed, so drawing and input
+// always agree.
+//
+//   ┌──────┬────────────────────────────────────────────┐
+//   │ ● ● ●│  ‹  ›  ⟳   [ address ...................]  │  toolbar
+//   │      ├────────────────────────────────────────────┤
+//   │ (ic) │                                            │
+//   │ (ic) │             web content                    │
+//   │  +   │                                            │
+//   │      │                                            │
+//   │  ⚙   │                                            │
+//   └──────┴────────────────────────────────────────────┘
+//    sidebar: tabs as icons only
+//
+// TODO(ui): this is the provisional layout — details still to be agreed.
+
+use import gfx::geom;
+use import gfx::geom::Rect;
+use import gfx::window;
+use crate::browser::theme;
+
+// What a point of the window belongs to.
+public enum Hit {
+    Nothing,
+    Close,
+    Minimize,
+    Maximize,
+    Tab(usize),
+    TabClose(usize),
+    NewTab,
+    Settings,
+    Back,
+    Forward,
+    Reload,
+    Address,
+    Content,
+    // Empty chrome: dragging moves the window.
+    Drag,
+    // Window edge (window::EDGE_*): dragging resizes.
+    Resize(i32),
+}
+
+public struct Layout {
+    public width : f32,
+    public height : f32,
+    public tab_count : usize,
+    public sidebar : Rect,
+    public toolbar : Rect,
+    public content : Rect,
+    public close : Rect,
+    public minimize : Rect,
+    public maximize : Rect,
+    public new_tab : Rect,
+    public settings : Rect,
+    public back : Rect,
+    public forward : Rect,
+    public reload : Rect,
+    public address : Rect,
+}
+
+const WINDOW_BUTTON : f32 = 12.0;
+const TABS_TOP : f32 = 48.0;
+
+public fn compute(width : f32, height : f32, tab_count : usize) -> Layout {
+    let sidebar : Rect = geom::rect(0.0, 0.0, theme::SIDEBAR_WIDTH, height);
+    let toolbar : Rect = geom::rect(theme::SIDEBAR_WIDTH, 0.0, width - theme::SIDEBAR_WIDTH, theme::TOOLBAR_HEIGHT);
+    let content : Rect = geom::rect(
+        theme::SIDEBAR_WIDTH,
+        theme::TOOLBAR_HEIGHT,
+        geom::max_f(width - theme::SIDEBAR_WIDTH - theme::CONTENT_MARGIN, 1.0),
+        geom::max_f(height - theme::TOOLBAR_HEIGHT - theme::CONTENT_MARGIN, 1.0));
+
+    // Window buttons in a row at the top of the sidebar, vertically centred on the toolbar.
+    let button_y : f32 = (theme::TOOLBAR_HEIGHT - WINDOW_BUTTON) / 2.0;
+    let gap : f32 = (theme::SIDEBAR_WIDTH - 3.0 * WINDOW_BUTTON) / 4.0;
+
+    let tile_x : f32 = (theme::SIDEBAR_WIDTH - theme::TAB_SIZE) / 2.0;
+    let new_tab_y : f32 = TABS_TOP + tab_count as f32 * (theme::TAB_SIZE + theme::TAB_GAP);
+
+    let button_top : f32 = (theme::TOOLBAR_HEIGHT - theme::BUTTON_SIZE) / 2.0;
+    let back : Rect = geom::rect(toolbar.x + 6.0, button_top, theme::BUTTON_SIZE, theme::BUTTON_SIZE);
+    let forward : Rect = back.offset(theme::BUTTON_SIZE + 2.0, 0.0);
+    let reload : Rect = forward.offset(theme::BUTTON_SIZE + 2.0, 0.0);
+    let address_x : f32 = reload.right() + 10.0;
+    let address : Rect = geom::rect(address_x, (theme::TOOLBAR_HEIGHT - theme::URLBAR_HEIGHT) / 2.0,
+        geom::max_f(width - theme::CONTENT_MARGIN - address_x, 40.0), theme::URLBAR_HEIGHT);
+
+    Layout {
+        width,
+        height,
+        tab_count,
+        sidebar,
+        toolbar,
+        content,
+        close: geom::rect(gap, button_y, WINDOW_BUTTON, WINDOW_BUTTON),
+        minimize: geom::rect(gap * 2.0 + WINDOW_BUTTON, button_y, WINDOW_BUTTON, WINDOW_BUTTON),
+        maximize: geom::rect(gap * 3.0 + WINDOW_BUTTON * 2.0, button_y, WINDOW_BUTTON, WINDOW_BUTTON),
+        new_tab: geom::rect(tile_x, new_tab_y, theme::TAB_SIZE, theme::TAB_SIZE),
+        settings: geom::rect(tile_x, height - theme::TAB_SIZE - 12.0, theme::TAB_SIZE, theme::TAB_SIZE),
+        back,
+        forward,
+        reload,
+        address,
+    }
+}
+
+impl Layout {
+    public fn tab(self, index : usize) -> Rect = geom::rect(
+        (theme::SIDEBAR_WIDTH - theme::TAB_SIZE) / 2.0,
+        TABS_TOP + index as f32 * (theme::TAB_SIZE + theme::TAB_GAP),
+        theme::TAB_SIZE,
+        theme::TAB_SIZE);
+
+    // The small close badge in the tab tile's top-right corner (visible on hover).
+    public fn tab_close(self, index : usize) -> Rect {
+        let tile : Rect = self.tab(index);
+        geom::rect(tile.right() - 13.0, tile.y - 3.0, 16.0, 16.0)
+    }
+
+    // Physical size of the content area: what the engine renders.
+    public fn content_width_px(self, scale : f32) -> u32 = (self.content.w * scale + 0.5) as u32;
+    public fn content_height_px(self, scale : f32) -> u32 = (self.content.h * scale + 0.5) as u32;
+
+    public fn hit(self, x : f32, y : f32, maximized : bool) -> Hit {
+        if not maximized {
+            let edge : i32 = self.edge(x, y);
+            if edge >= 0 {
+                return Hit::Resize(edge);
+            }
+        }
+        if self.close.inset(-4.0).contains(x, y) { return Hit::Close; }
+        if self.minimize.inset(-4.0).contains(x, y) { return Hit::Minimize; }
+        if self.maximize.inset(-4.0).contains(x, y) { return Hit::Maximize; }
+        for i in 0..self.tab_count {
+            if self.tab_close(i).contains(x, y) { return Hit::TabClose(i); }
+            if self.tab(i).contains(x, y) { return Hit::Tab(i); }
+        }
+        if self.new_tab.contains(x, y) { return Hit::NewTab; }
+        if self.settings.contains(x, y) { return Hit::Settings; }
+        if self.back.contains(x, y) { return Hit::Back; }
+        if self.forward.contains(x, y) { return Hit::Forward; }
+        if self.reload.contains(x, y) { return Hit::Reload; }
+        if self.address.contains(x, y) { return Hit::Address; }
+        if self.content.contains(x, y) { return Hit::Content; }
+        Hit::Drag
+    }
+
+    // Which window edge or corner is under the point, or -1.
+    fn edge(self, x : f32, y : f32) -> i32 {
+        let b : f32 = theme::RESIZE_BORDER;
+        let left : bool = x < b;
+        let right : bool = x >= self.width - b;
+        let top : bool = y < b;
+        let bottom : bool = y >= self.height - b;
+        if top and left { return window::EDGE_NW; }
+        if top and right { return window::EDGE_NE; }
+        if bottom and left { return window::EDGE_SW; }
+        if bottom and right { return window::EDGE_SE; }
+        if top { return window::EDGE_N; }
+        if bottom { return window::EDGE_S; }
+        if left { return window::EDGE_W; }
+        if right { return window::EDGE_E; }
+        -1
+    }
+}

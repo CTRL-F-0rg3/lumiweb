@@ -1,0 +1,41 @@
+// gfx::color — colours as four f32 channels in 0..1 (straight alpha, sRGB like CSS).
+//
+//   let accent : Color = color::hex(0x7c5cff);
+//   let glass  : Color = color::hex_alpha(0xffffff, 0.08);
+
+public struct Color {
+    public r : f32,
+    public g : f32,
+    public b : f32,
+    public a : f32,
+}
+
+public fn rgba(r : f32, g : f32, b : f32, a : f32) -> Color = Color { r, g, b, a };
+
+// 0xRRGGBB, opaque.
+public fn hex(value : u32) -> Color = hex_alpha(value, 1.0);
+
+// 0xRRGGBB with a separate alpha.
+public fn hex_alpha(value : u32, a : f32) -> Color = Color {
+    r: ((value >> 16) & 255) as f32 / 255.0,
+    g: ((value >> 8) & 255) as f32 / 255.0,
+    b: (value & 255) as f32 / 255.0,
+    a,
+};
+
+public fn transparent() -> Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+public fn white() -> Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+public fn black() -> Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+
+// The same colour with its alpha multiplied by `opacity` (for fades).
+public fn faded(c : Color, opacity : f32) -> Color = Color { a: c.a * opacity, ..c };
+
+public fn with_alpha(c : Color, a : f32) -> Color = Color { a, ..c };
+
+// Linear blend: t = 0 gives `a`, t = 1 gives `b`.
+public fn mix(a : Color, b : Color, t : f32) -> Color = Color {
+    r: a.r + (b.r - a.r) * t,
+    g: a.g + (b.g - a.g) * t,
+    b: a.b + (b.b - a.b) * t,
+    a: a.a + (b.a - a.a) * t,
+};

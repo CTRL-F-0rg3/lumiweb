@@ -1,0 +1,278 @@
+// browser::state — the browser's data and the actions that change it.
+//
+// Input handling (browser::input) and drawing (browser::draw) work on this struct;
+// keeping the actions here means every way of doing something (click, shortcut,
+// page request) goes through the same code.
+
+use import std::env;
+use import gfx::canvas::Canvas;
+use import gfx::text;
+use import gfx::text::Font;
+use import gfx::texture;
+use import gfx::texture::Texture;
+use import gfx::window;
+use import gfx::window::Window;
+use crate::browser::address;
+use crate::browser::layout;
+use crate::browser::layout::Hit;
+use crate::browser::layout::Layout;
+use crate::browser::tab;
+use crate::browser::tab::Tab;
+use crate::browser::text_field;
+use crate::browser::text_field::TextField;
+use crate::browser::web;
+use crate::browser::web::Pixels;
+
+public struct Browser {
+    public window : Window,
+    // Owns the fonts too: text is drawn with b.canvas.text(theme::FONT_UI, …).
+    public canvas : Canvas,
+    public engine_name : str,
+    // Never empty while the browser runs: closing the last tab opens a blank one.
+    public tabs : [Tab],
+    public active : usize,
+    public address : TextField,
+    // The active tab's last frame on the GPU.
+    public content : Texture,
+    public has_content : bool,
+    public mouse_x : f32,
+    public mouse_y : f32,
+    public hovered : Hit,
+    // A mouse button went down on the page: moves and the release go to the page
+    // even outside it (dragging a selection, a scrollbar…).
+    public pressed_on_page : bool,
+    // Link under the mouse, shown in the bottom-left corner.
+    public status : str,
+    public running : bool,
+    // Something changed: draw a new frame.
+    public dirty : bool,
+    // Film controls (browser/video.xro): shown until this time, what is being dragged
+    // (video::DRAG_*), and the volume to restore when unmuting.
+    public video_controls_until : f64,
+    public video_drag : i32,
+    public video_unmute_volume : f64,
+}
+
+public fn new(win : Window, engine_name : str) -> Browser ! str {
+    let mut canvas : Canvas = Canvas::new(win)?;
+    let mut font : Font = text::load_system("sans-serif", 400)?;
+    font.add_fallback("Noto Sans");
+    font.add_fallback("Noto Sans CJK JP");
+    canvas.add_font(font);           // index theme::FONT_UI
+    Browser {
+        window: win,
+        canvas,
+        engine_name,
+        tabs: [],
+        active: 0,
+        address: text_field::new(),
+        content: Texture { handle: 0, width: 0, height: 0 },
+        has_content: false,
+        mouse_x: 0.0,
+        mouse_y: 0.0,
+        hovered: Hit::Nothing,
+        pressed_on_page: false,
+        status: "",
+        running: true,
+        dirty: true,
+        video_controls_until: 0.0,
+        video_drag: 0,
+        video_unmute_volume: 100.0,
+    }
+}
+
+// Where the engine keeps cookies and storage.
+public fn profile_dir() -> str {
+    let home : str = env::var("HOME") ?? "/tmp";
+    f"{home}/.local/share/lumiweb/next-profile"
+}
+
+impl Browser {
+    public fn layout(self) -> Layout = layout::compute(self.window.width(), self.window.height(), self.tabs.len());
+
+    public fn tab_for_view(self, view : u32) -> usize? {
+        for i in 0..self.tabs.len() {
+            if self.tabs[i].view == view {
+                return some(i);
+            }
+        }
+        none
+    }
+
+    public fn active_view(self) -> u32 = if self.tabs.len() == 0 { 0 } else { self.tabs[self.active].view };
+
+    // --- tabs ----------------------------------------------------------------------
+
+    // Opens a tab and switches to it. An empty `url` gives the start screen with the
+    // address bar focused.
+    public fn open_tab(mut self, url : str) -> unit {
+        let lay : Layout = self.layout();
+        let scale : f32 = self.window.scale();
+        let w : u32 = lay.content_width_px(scale);
+        let h : u32 = lay.content_height_px(scale);
+        let view : u32 = web::create_view(w, h, scale) catch {
+            print("lumiweb: the engine could not open a tab");
+            return;
+        };
+        self.tabs.push(tab::new(view, w, h));
+        self.activate(self.tabs.len() - 1);
+        if url.len() > 0 {
+            self.load(url);
+        } else {
+            self.address.set_text("");
+            self.address.focus();
+        }
+    }
+
+    // Shows a view the engine created by itself (a popup, a link with target=_blank).
+    public fn adopt_view(mut self, view : u32, url : str) -> unit {
+        let mut t : Tab = tab::new(view, 0, 0);
+        t.url = url;
+        self.tabs.push(t);
+        self.activate(self.tabs.len() - 1);
+    }
+
+    public fn close_tab(mut self, index : usize) -> unit {
+        if index >= self.tabs.len() {
+            return;
+        }
+        web::destroy_view(self.tabs[index].view);
+        self.tabs[index].drop_favicon();
+        self.tabs[index].close_video();
+        // Remove by rebuilding the list (lists have no `remove` yet).
+        let mut kept : [Tab] = [];
+        for i in 0..self.tabs.len() {
+            if i != index {
+                kept.push(self.tabs[i]);
+            }
+        }
+        self.tabs = kept;
+        if self.tabs.len() == 0 {
+            self.has_content = false;
+            self.open_tab("");
+            return;
+        }
+        let next : usize = if self.active > index { self.active - 1 }
+            elif self.active == index and index >= self.tabs.len() { self.tabs.len() - 1 }
+            else { self.active };
+        self.active = next;
+        self.activate(next);
+    }
+
+    public fn close_active_tab(mut self) -> unit {
+        let index : usize = self.active;
+        self.close_tab(index);
+    }
+
+    public fn activate(mut self, index : usize) -> unit {
+        if index >= self.tabs.len() {
+            return;
+        }
+        for i in 0..self.tabs.len() {
+            web::set_visible(self.tabs[i].view, i == index);
+        }
+        self.active = index;
+        self.has_content = false;
+        self.sync_view_size();
+        self.show_frame(true);
+        let t : Tab = self.tabs[index];
+        self.address.blur();
+        self.address.set_text(address::display(t.url));
+        self.update_title();
+        self.dirty = true;
+    }
+
+    public fn next_tab(mut self, step : i32) -> unit {
+        let count : i32 = self.tabs.len() as i32;
+        let next : i32 = ((self.active as i32 + step) % count + count) % count;
+        self.activate(next as usize);
+    }
+
+    // --- navigation ------------------------------------------------------------------
+
+    // Loads what the user typed (a URL or a search) in the active tab.
+    public fn load(mut self, input : str) -> unit {
+        let url : str = address::from_input(input);
+        let view : u32 = self.active_view();
+        self.tabs[self.active].url = url;
+        self.address.blur();
+        self.address.set_text(address::display(url));
+        web::load(view, url);
+        web::set_focused(view, true);
+        self.dirty = true;
+    }
+
+    public fn go_back(mut self) -> unit { web::go_back(self.active_view()); }
+    public fn go_forward(mut self) -> unit { web::go_forward(self.active_view()); }
+
+    public fn reload(mut self) -> unit {
+        let t : Tab = self.tabs[self.active];
+        if t.loading {
+            web::stop(t.view);
+        } else {
+            web::reload(t.view);
+        }
+    }
+
+    public fn focus_address(mut self) -> unit {
+        self.address.focus();
+        web::set_focused(self.active_view(), false);
+        self.dirty = true;
+    }
+
+    // --- engine output ---------------------------------------------------------------
+
+    // Makes the engine render at the current content size.
+    public fn sync_view_size(mut self) -> unit {
+        if self.tabs.len() == 0 {
+            return;
+        }
+        let lay : Layout = self.layout();
+        let scale : f32 = self.window.scale();
+        let w : u32 = lay.content_width_px(scale);
+        let h : u32 = lay.content_height_px(scale);
+        let t : Tab = self.tabs[self.active];
+        if t.view_width != w or t.view_height != h {
+            web::resize(t.view, w, h, scale);
+            self.tabs[self.active].view_width = w;
+            self.tabs[self.active].view_height = h;
+        }
+    }
+
+    // Copies the active view's newest frame to the GPU. With `force`, the last frame
+    // is taken even if the engine has nothing new (after switching tabs).
+    public fn show_frame(mut self, force : bool) -> unit {
+        let view : u32 = self.active_view();
+        if not web::paint(view) and not force {
+            return;
+        }
+        let frame : Pixels = web::pixels(view);
+        if frame.address == 0 or frame.width == 0 or frame.height == 0 {
+            return;
+        }
+        if not self.has_content or self.content.width != frame.width or self.content.height != frame.height {
+            if self.content.handle != 0 {
+                self.content.destroy();
+            }
+            self.content = texture::create(frame.width, frame.height, texture::FORMAT_RGBA8) catch {
+                self.has_content = false;
+                return;
+            };
+        }
+        self.content.write(0, 0, frame.width, frame.height, frame.address, frame.stride);
+        self.has_content = true;
+        self.dirty = true;
+    }
+
+    public fn update_title(self) -> unit {
+        let t : Tab = self.tabs[self.active];
+        if t.title.len() > 0 {
+            self.window.set_title(f"{t.title} — LumiWeb");
+        } else {
+            self.window.set_title("LumiWeb");
+        }
+    }
+
+    // Is the mouse over the page (where the engine should get the events)?
+    public fn mouse_on_page(self) -> bool = self.hovered == Hit::Content;
+}

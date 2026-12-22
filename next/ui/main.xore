@@ -1,0 +1,15 @@
+// LumiWeb (next) — a web browser written in xore.
+//
+// Layers, from the bottom:
+//   native/lumigfx      Rust: window, input, wgpu            -> lib/lumigfx (raw)
+//   lib/gfx             xore: canvas, text, colours, animation (the graphics library)
+//   native/engine-*     Rust: Servo / Gecko / stub behind lumi_engine.h -> lib/engine
+//   browser/            xore: the browser itself
+//
+// See next/README.md.
+
+use crate::browser::app;
+
+fn main() -> unit ! str {
+    app::run()?;
+}

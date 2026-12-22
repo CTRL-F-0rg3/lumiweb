@@ -1,0 +1,335 @@
+// gfx::canvas — immediate-mode 2D drawing on top of lumigfx.
+//
+// Every frame:
+//
+//   if canvas.begin(theme.background) {
+//       canvas.shadow(card, 14.0, 24.0, color::hex_alpha(0x000000, 0.35));
+//       canvas.fill(card, 14.0, theme.surface);
+//       canvas.text(ui_font, "Hello", 20.0, 40.0, 15.0, theme.text);
+//       canvas.end();
+//   }
+//
+// All coordinates are logical pixels. Shapes are drawn with signed distance fields,
+// so corners, borders and shadows stay smooth at any scale. Vertices are collected in
+// one buffer and sent to the GPU in batches; a batch ends when the texture or the
+// clip rectangle changes, or the buffer is full.
+
+use import lumigfx;
+use import gfx::color;
+use import gfx::color::Color;
+use import gfx::geom;
+use import gfx::geom::Rect;
+use import gfx::shader;
+use import gfx::text;
+use import gfx::text::Font;
+use import gfx::text::Glyph;
+use import gfx::texture;
+use import gfx::texture::Texture;
+use import gfx::window::Window;
+
+extern fn malloc(size : usize) -> usize;
+extern fn free(address : usize) -> unit;
+extern fn sinf(x : f32) -> f32;
+extern fn cosf(x : f32) -> f32;
+extern fn atan2f(y : f32, x : f32) -> f32;
+extern fn sqrtf(x : f32) -> f32;
+extern fn floorf(x : f32) -> f32;
+
+const VERTEX_BYTES : usize = 88;          // shader::FLOATS_PER_VERTEX * 4
+const QUADS_PER_BATCH : usize = 4096;
+const BATCH_BYTES : usize = 2162688;      // QUADS_PER_BATCH * 6 * VERTEX_BYTES
+
+// How far the quad reaches past the shape, so the anti-aliased edge is not cut off.
+const EDGE_PAD : f32 = 1.5;
+
+public struct Canvas {
+    public window : Window,
+    // Size of the frame being drawn, logical pixels, and physical pixels per logical one.
+    public width : f32,
+    public height : f32,
+    public scale : f32,
+    pipeline : u32,
+    white : Texture,
+    // Texture bound for the batch being collected (shapes work with any texture).
+    texture : u32,
+    vertices : usize,
+    used : usize,           // bytes of `vertices` in use
+    clips : [Rect],
+    // Fonts added with `add_font`; text functions take an index into this list.
+    fonts : [Font],
+    drawing : bool,
+}
+
+impl Canvas {
+    public fn new(window : Window) -> Self ! str {
+        let pipeline : u32 = lumigfx::lg_pipeline_create(shader::UI, shader::UI.len(), shader::LAYOUT, shader::LAYOUT.len());
+        if pipeline == 0 {
+            fail f"{lumigfx::lg_last_error()}";
+        }
+        let white : Texture = texture::create(1, 1, texture::FORMAT_RGBA8)?;
+        let pixel : usize = malloc(4);
+        unsafe {
+            let p : *u32 = pixel as *u32;
+            p.write(0xffffffff);
+        }
+        white.write(0, 0, 1, 1, pixel, 4);
+        free(pixel);
+
+        Self {
+            window,
+            width: window.width(),
+            height: window.height(),
+            scale: window.scale(),
+            pipeline,
+            white,
+            texture: white.handle,
+            vertices: malloc(BATCH_BYTES),
+            used: 0,
+            clips: [],
+            fonts: [],
+            drawing: false,
+        }
+    }
+
+    // Starts a frame. Returns false when the window cannot be drawn right now
+    // (minimised, being resized); then skip drawing and do not call `end`.
+    public fn begin(mut self, clear : Color) -> bool {
+        self.scale = self.window.scale();
+        self.width = self.window.width();
+        self.height = self.window.height();
+        self.used = 0;
+        self.texture = self.white.handle;
+        self.clips = [];
+        self.drawing = lumigfx::lg_frame_begin(self.window.handle, clear.r, clear.g, clear.b, clear.a) != 0;
+        self.drawing
+    }
+
+    // Sends everything to the GPU and shows the frame.
+    public fn end(mut self) -> unit {
+        if not self.drawing {
+            return;
+        }
+        self.flush();
+        lumigfx::lg_frame_end(self.window.handle);
+        self.drawing = false;
+    }
+
+    // --- shapes ------------------------------------------------------------------
+
+    public fn fill(mut self, r : Rect, radius : f32, c : Color) -> unit {
+        self.shape(r, radius, c, 0.0, color::transparent(), 0.0);
+    }
+
+    // Filled shape with a border drawn inside its edge.
+    public fn fill_bordered(mut self, r : Rect, radius : f32, c : Color, border_width : f32, border : Color) -> unit {
+        self.shape(r, radius, c, border_width, border, 0.0);
+    }
+
+    // Outline only.
+    public fn stroke(mut self, r : Rect, radius : f32, width : f32, c : Color) -> unit {
+        self.shape(r, radius, color::transparent(), width, c, 0.0);
+    }
+
+    // Soft shadow of a rounded rectangle; `blur` is its softness in pixels.
+    // Draw it before the shape itself.
+    public fn shadow(mut self, r : Rect, radius : f32, blur : f32, c : Color) -> unit {
+        self.shape(r, radius, c, 0.0, color::transparent(), blur);
+    }
+
+    public fn circle(mut self, cx : f32, cy : f32, radius : f32, c : Color) -> unit {
+        self.fill(geom::rect(cx - radius, cy - radius, radius * 2.0, radius * 2.0), radius, c);
+    }
+
+    // A line with round ends.
+    public fn line(mut self, x1 : f32, y1 : f32, x2 : f32, y2 : f32, width : f32, c : Color) -> unit {
+        let dx : f32 = x2 - x1;
+        let dy : f32 = y2 - y1;
+        let length : f32 = sqrtf(dx * dx + dy * dy);
+        if length < 0.001 {
+            self.circle(x1, y1, width / 2.0, c);
+            return;
+        }
+        let half_w : f32 = length / 2.0 + width / 2.0;
+        let half_h : f32 = width / 2.0;
+        self.quad((x1 + x2) / 2.0, (y1 + y2) / 2.0, dx / length, dy / length, half_w, half_h, half_h,
+            0.0, 0.0, 1.0, 1.0, c, 0.0, color::transparent(), shader::MODE_SHAPE, 0.0, 0.0);
+    }
+
+    // An arc of a circle (used for spinners and icons), from angle `start` to `end`
+    // in radians, drawn as short line segments.
+    public fn arc(mut self, cx : f32, cy : f32, radius : f32, start : f32, end : f32, width : f32, c : Color) -> unit {
+        let steps : i32 = 16;
+        let step : f32 = (end - start) / steps as f32;
+        for i in 0..steps {
+            let a0 : f32 = start + step * i as f32;
+            let a1 : f32 = a0 + step;
+            self.line(cx + cosf(a0) * radius, cy + sinf(a0) * radius, cx + cosf(a1) * radius, cy + sinf(a1) * radius, width, c);
+        }
+    }
+
+    // --- images and text -----------------------------------------------------------
+
+    // Draws a texture stretched over `r`, with rounded corners and an opacity.
+    public fn image(mut self, tex : Texture, r : Rect, radius : f32, opacity : f32) -> unit {
+        self.use_texture(tex.handle);
+        let tint : Color = color::rgba(1.0, 1.0, 1.0, opacity);
+        self.quad(r.center_x(), r.center_y(), 1.0, 0.0, r.w / 2.0, r.h / 2.0, radius,
+            0.0, 0.0, 1.0, 1.0, tint, 0.0, color::transparent(), shader::MODE_IMAGE, 0.0, 0.0);
+    }
+
+    // One glyph from a coverage atlas; used by gfx::text.
+    public fn glyph(mut self, atlas : u32, r : Rect, u0 : f32, v0 : f32, u1 : f32, v1 : f32, c : Color) -> unit {
+        self.use_texture(atlas);
+        self.quad(r.center_x(), r.center_y(), 1.0, 0.0, r.w / 2.0, r.h / 2.0, 0.0,
+            u0, v0, u1, v1, c, 0.0, color::transparent(), shader::MODE_GLYPH, 0.0, -1.0);
+    }
+
+    // --- text ----------------------------------------------------------------------
+
+    // Hands a font to the canvas; the returned number selects it in `text`, `measure`…
+    public fn add_font(mut self, own font : Font) -> usize {
+        self.fonts.push(font);
+        self.fonts.len() - 1
+    }
+
+    // Draws one line of text with its baseline at `y`. Returns the x where it ends.
+    public fn text(mut self, font : usize, value : str, x : f32, y : f32, size : f32, c : Color) -> f32 {
+        let scale : f32 = self.scale;
+        let size_px : f32 = size * scale;
+        let atlas_size : f32 = self.fonts[font].atlas_size();
+        let atlas : u32 = self.fonts[font].atlas.handle;
+        // The pen moves in physical pixels; the baseline is snapped to the pixel grid
+        // so text stays crisp.
+        let mut pen : f32 = x * scale;
+        let baseline : f32 = floorf(y * scale + 0.5);
+        let mut i : usize = 0;
+        let mut previous : u32 = 0;
+        while i < value.len() {
+            let cp : u32 = text::next_char(value, i);
+            if previous != 0 {
+                pen += self.fonts[font].kern(previous, cp, size_px);
+            }
+            previous = cp;
+            let g : Glyph = self.fonts[font].lookup(cp, size_px) ?? continue;
+            if g.w > 0 {
+                let gx : f32 = floorf(pen + g.left + 0.5);
+                let gy : f32 = baseline + g.top;
+                self.glyph(atlas,
+                    geom::rect(gx / scale, gy / scale, g.w as f32 / scale, g.h as f32 / scale),
+                    g.x as f32 / atlas_size, g.y as f32 / atlas_size,
+                    (g.x + g.w) as f32 / atlas_size, (g.y + g.h) as f32 / atlas_size, c);
+            }
+            pen += g.advance;
+        }
+        pen / scale
+    }
+
+    // Width of one line of text, logical px.
+    public fn measure(self, font : usize, value : str, size : f32) -> f32 = self.fonts[font].measure(value, size, self.scale);
+
+    // Baseline that centres a line of text vertically on `center_y`.
+    public fn baseline(self, font : usize, center_y : f32, size : f32) -> f32 = self.fonts[font].baseline_for_center(center_y, size);
+
+    // How many bytes of `value` fit into `max_width`.
+    public fn fit(self, font : usize, value : str, size : f32, max_width : f32) -> usize =
+        self.fonts[font].fit(value, size, self.scale, max_width);
+
+    // --- clipping ------------------------------------------------------------------
+
+    // Only the part of later drawing inside `r` (and inside the current clip) shows.
+    public fn push_clip(mut self, r : Rect) -> unit {
+        let clipped : Rect = if self.clips.len() == 0 { r } else { r.intersect(self.clips[self.clips.len() - 1]) };
+        self.clips.push(clipped);
+        self.apply_clip();
+    }
+
+    public fn pop_clip(mut self) -> unit {
+        match self.clips.pop() {
+            some(_) => {}
+            none => {}
+        }
+        self.apply_clip();
+    }
+
+    fn apply_clip(mut self) -> unit {
+        self.flush();
+        let handle : u32 = self.window.handle;
+        if self.clips.len() == 0 {
+            lumigfx::lg_frame_scissor_reset(handle);
+            return;
+        }
+        let r : Rect = self.clips[self.clips.len() - 1];
+        let s : f32 = self.scale;
+        lumigfx::lg_frame_scissor(handle, (r.x * s) as u32, (r.y * s) as u32, (r.w * s + 0.5) as u32, (r.h * s + 0.5) as u32);
+    }
+
+    // --- batching ------------------------------------------------------------------
+
+    fn use_texture(mut self, handle : u32) -> unit {
+        if handle != self.texture {
+            self.flush();
+            self.texture = handle;
+        }
+    }
+
+    // Sends the collected vertices as one draw call.
+    public fn flush(mut self) -> unit {
+        if self.used == 0 or not self.drawing {
+            self.used = 0;
+            return;
+        }
+        let count : u32 = (self.used / VERTEX_BYTES) as u32;
+        lumigfx::lg_frame_draw(self.window.handle, self.pipeline, self.texture, self.vertices, self.used, count);
+        self.used = 0;
+    }
+
+    fn shape(mut self, r : Rect, radius : f32, fill : Color, border_width : f32, border : Color, blur : f32) -> unit {
+        self.quad(r.center_x(), r.center_y(), 1.0, 0.0, r.w / 2.0, r.h / 2.0, radius,
+            0.0, 0.0, 1.0, 1.0, fill, border_width, border, shader::MODE_SHAPE, blur, 0.0);
+    }
+
+    // The single primitive everything is built from: a quad around a (possibly rotated)
+    // rounded rectangle. (ax, ay) is the unit vector of the shape's x axis.
+    // `pad` < 0 means "exact quad, no padding" (glyphs, which must not grow).
+    fn quad(mut self, cx : f32, cy : f32, ax : f32, ay : f32, half_w : f32, half_h : f32, radius : f32,
+            u0 : f32, v0 : f32, u1 : f32, v1 : f32,
+            fill : Color, border_width : f32, border : Color, mode : f32, blur : f32, pad : f32) -> unit {
+        if not self.drawing {
+            return;
+        }
+        if self.used + 6 * VERTEX_BYTES > BATCH_BYTES {
+            self.flush();
+        }
+        let grow : f32 = if pad < 0.0 { 0.0 } else { EDGE_PAD + blur * 2.0 + pad };
+        let ex : f32 = half_w + grow;
+        let ey : f32 = half_h + grow;
+        // Texture coordinates follow the padded quad so the image is not stretched.
+        let du : f32 = if half_w > 0.0 { (u1 - u0) * grow / (2.0 * half_w) } else { 0.0 };
+        let dv : f32 = if half_h > 0.0 { (v1 - v0) * grow / (2.0 * half_h) } else { 0.0 };
+        let f : Color = premultiply(fill);
+        let b : Color = premultiply(border);
+        // Corners: top-left, top-right, bottom-right, bottom-left.
+        let lx : [f32; 4] = [-ex, ex, ex, -ex];
+        let ly : [f32; 4] = [-ey, -ey, ey, ey];
+        let us : [f32; 4] = [u0 - du, u1 + du, u1 + du, u0 - du];
+        let vs : [f32; 4] = [v0 - dv, v0 - dv, v1 + dv, v1 + dv];
+        let order : [usize; 6] = [0, 1, 2, 0, 2, 3];
+        for i in order {
+            let px : f32 = cx + ax * lx[i] - ay * ly[i];
+            let py : f32 = cy + ay * lx[i] + ax * ly[i];
+            unsafe {
+                let p : *f32 = (self.vertices + self.used) as *f32;
+                p[0] = px; p[1] = py;
+                p[2] = us[i]; p[3] = vs[i];
+                p[4] = lx[i]; p[5] = ly[i];
+                p[6] = half_w; p[7] = half_h; p[8] = radius; p[9] = border_width;
+                p[10] = f.r; p[11] = f.g; p[12] = f.b; p[13] = f.a;
+                p[14] = b.r; p[15] = b.g; p[16] = b.b; p[17] = b.a;
+                p[18] = mode; p[19] = blur; p[20] = 0.0; p[21] = 0.0;
+            }
+            self.used += VERTEX_BYTES;
+        }
+    }
+}
+
+fn premultiply(c : Color) -> Color = Color { r: c.r * c.a, g: c.g * c.a, b: c.b * c.a, a: c.a };

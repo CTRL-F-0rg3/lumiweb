@@ -1,0 +1,124 @@
+// browser::web — the web engine, as xore types.
+//
+// Thin layer over lib/engine (the lw_* C functions): copies returned strings,
+// passes string lengths, and turns the event queue into `WebEvent` values.
+// Coordinates and sizes are physical pixels, relative to the view.
+
+use import engine;
+
+// Event kinds (LW_EVENT_* in native/engine-api/lumi_engine.h).
+public const FRAME_READY : i32 = 1;
+public const URL_CHANGED : i32 = 2;
+public const TITLE_CHANGED : i32 = 3;
+public const LOAD_STARTED : i32 = 4;
+public const LOAD_PROGRESS : i32 = 5;
+public const LOAD_FINISHED : i32 = 6;
+public const FAVICON_CHANGED : i32 = 7;
+public const HISTORY_CHANGED : i32 = 8;
+public const CURSOR_CHANGED : i32 = 9;
+public const VIEW_OPENED : i32 = 10;       // `view` is the new view, already created
+public const CLOSE_REQUESTED : i32 = 11;
+public const CRASHED : i32 = 12;
+public const STATUS_TEXT : i32 = 13;
+public const SCRIPT_RESULT : i32 = 14;     // `value` = id from eval(), `text` = the result
+
+public struct WebEvent {
+    public kind : i32,
+    public view : u32,
+    public text : str,
+    public value : f32,
+}
+
+// A frame or favicon in engine memory (premultiplied RGBA8).
+public struct Pixels {
+    public address : usize,
+    public width : u32,
+    public height : u32,
+    public stride : u32,
+}
+
+// Starts the engine. `wake` is lumigfx's wake callback address. Returns its name.
+public fn init(wake : usize, profile_dir : str) -> str ! str {
+    if engine::lw_engine_init(wake, profile_dir, profile_dir.len()) == 0 {
+        fail f"{engine::lw_engine_last_error()}";
+    }
+    f"{engine::lw_engine_name()}"
+}
+
+// Colour schemes for web pages (LW_COLOR_SCHEME_* in lumi_engine.h).
+public const SCHEME_SITE : u32 = 0;        // pages as their authors made them
+public const SCHEME_DARK : u32 = 1;        // prefers-color-scheme: dark
+public const SCHEME_FORCE_DARK : u32 = 2;  // dark, and light pages get darkened too
+
+public fn set_color_scheme(scheme : u32) -> unit { engine::lw_engine_set_color_scheme(scheme); }
+
+public fn spin() -> unit { engine::lw_engine_spin(); }
+public fn shutdown() -> unit { engine::lw_engine_shutdown(); }
+
+public fn next_event() -> WebEvent? {
+    let kind : i32 = engine::lw_event_next();
+    if kind == 0 {
+        return none;
+    }
+    some(WebEvent {
+        kind,
+        view: engine::lw_event_view(),
+        text: f"{engine::lw_event_text()}",
+        value: engine::lw_event_value(),
+    })
+}
+
+public fn create_view(width : u32, height : u32, scale : f32) -> u32 ! str {
+    let view : u32 = engine::lw_view_create(width, height, scale);
+    if view == 0 {
+        fail f"{engine::lw_engine_last_error()}";
+    }
+    view
+}
+
+public fn destroy_view(view : u32) -> unit { engine::lw_view_destroy(view); }
+public fn load(view : u32, url : str) -> unit { engine::lw_view_load(view, url, url.len()); }
+public fn reload(view : u32) -> unit { engine::lw_view_reload(view); }
+public fn stop(view : u32) -> unit { engine::lw_view_stop(view); }
+public fn go_back(view : u32) -> unit { engine::lw_view_go_back(view); }
+public fn go_forward(view : u32) -> unit { engine::lw_view_go_forward(view); }
+public fn resize(view : u32, width : u32, height : u32, scale : f32) -> unit { engine::lw_view_resize(view, width, height, scale); }
+public fn set_visible(view : u32, visible : bool) -> unit { engine::lw_view_set_visible(view, if visible { 1 } else { 0 }); }
+public fn set_focused(view : u32, focused : bool) -> unit { engine::lw_view_set_focused(view, if focused { 1 } else { 0 }); }
+public fn set_zoom(view : u32, zoom : f32) -> unit { engine::lw_view_set_zoom(view, zoom); }
+public fn run_script(view : u32, script : str) -> unit { engine::lw_view_run_script(view, script, script.len()); }
+// Evaluates a script; its value comes back as a SCRIPT_RESULT event with this id
+// (0 = the engine cannot do it).
+public fn eval(view : u32, script : str) -> u32 = engine::lw_view_eval(view, script, script.len());
+
+public fn mouse_move(view : u32, x : f32, y : f32) -> unit { engine::lw_view_mouse_move(view, x, y); }
+public fn mouse_button(view : u32, button : i32, pressed : bool, x : f32, y : f32) -> unit {
+    engine::lw_view_mouse_button(view, button, if pressed { 1 } else { 0 }, x, y);
+}
+public fn mouse_leave(view : u32) -> unit { engine::lw_view_mouse_leave(view); }
+public fn wheel(view : u32, dx : f32, dy : f32, x : f32, y : f32) -> unit { engine::lw_view_wheel(view, dx, dy, x, y); }
+public fn key(view : u32, key : i32, codepoint : u32, mods : u32, pressed : bool) -> unit {
+    engine::lw_view_key(view, key, codepoint, mods, if pressed { 1 } else { 0 });
+}
+public fn text(view : u32, text : str) -> unit { engine::lw_view_text(view, text, text.len()); }
+
+// Renders the view if it changed; true when new pixels are ready.
+public fn paint(view : u32) -> bool = engine::lw_view_paint(view) != 0;
+
+// The last painted frame (address 0 if there is none yet).
+public fn pixels(view : u32) -> Pixels = Pixels {
+    address: engine::lw_view_pixels(view),
+    width: engine::lw_view_pixels_width(view),
+    height: engine::lw_view_pixels_height(view),
+    stride: engine::lw_view_pixels_stride(view),
+};
+
+public fn favicon(view : u32) -> Pixels {
+    let width : u32 = engine::lw_view_favicon_width(view);
+    Pixels { address: engine::lw_view_favicon_pixels(view), width, height: engine::lw_view_favicon_height(view), stride: width * 4 }
+}
+
+public fn url(view : u32) -> str = f"{engine::lw_view_url(view)}";
+public fn title(view : u32) -> str = f"{engine::lw_view_title(view)}";
+public fn can_go_back(view : u32) -> bool = engine::lw_view_can_go_back(view) != 0;
+public fn can_go_forward(view : u32) -> bool = engine::lw_view_can_go_forward(view) != 0;

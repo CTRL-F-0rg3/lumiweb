@@ -1,0 +1,13 @@
+[package]
+name = "lumimedia"
+version = "0.1.0"
+edition = "2021"
+description = "Video players (libmpv) rendered into memory, with a flat C ABI for xore"
+license = "MIT"
+
+[lib]
+name = "lumimedia"
+crate-type = ["cdylib"]
+
+# libmpv comes from the system (pacman: mpv); see build.rs.
+[dependencies]

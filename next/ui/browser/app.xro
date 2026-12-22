@@ -1,0 +1,109 @@
+// browser::app — start-up and the main loop.
+
+use import std::env;
+use import lumigfx;
+use import gfx::window;
+use import gfx::window::Event;
+use crate::browser::draw;
+use crate::browser::player;
+use crate::browser::video;
+use crate::browser::input;
+use crate::browser::state;
+use crate::browser::state::Browser;
+use crate::browser::theme;
+use crate::browser::web;
+use crate::browser::web::WebEvent;
+
+const WINDOW_WIDTH : u32 = 1280;
+const WINDOW_HEIGHT : u32 = 820;
+// While nothing moves, wake up at least this often to let the engine work.
+const IDLE_TIMEOUT_MS : i32 = 50;
+
+public fn run() -> unit ! str {
+    window::init()?;
+    let win : window::Window = window::open("LumiWeb", WINDOW_WIDTH, WINDOW_HEIGHT,
+        window::UNDECORATED | window::TRANSPARENT)?;
+    let engine_name : str = web::init(lumigfx::lg_wake_callback(), state::profile_dir())?;
+    web::set_color_scheme(theme::PAGE_SCHEME);
+    player::init(lumigfx::lg_wake_callback());
+    let mut b : Browser = state::new(win, engine_name)?;
+
+    // `lumiweb <url>` opens that page; otherwise a blank tab.
+    let first : str = if env::arg_count() > 1 { env::arg(1) } else { "" };
+    b.open_tab(first);
+
+    // Testing aid: LUMIWEB_CAPTURE=shot.png [LUMIWEB_CAPTURE_AFTER=seconds] saves one
+    // frame of the window and quits. The window stays interactive meanwhile.
+    let capture_path : str = env::var("LUMIWEB_CAPTURE") ?? "";
+    let capture_after : f64 = seconds(env::var("LUMIWEB_CAPTURE_AFTER") ?? "5");
+    let mut capture_frames : i32 = -1;
+
+    let mut last : f64 = window::time();
+    let mut animating : bool = false;
+    while b.running {
+        if capture_path.len() > 0 and capture_frames < 0 and window::time() > capture_after {
+            b.window.capture(capture_path);
+            b.dirty = true;
+            capture_frames = 2;
+        }
+        window::pump(if animating or b.dirty { 0 } else { IDLE_TIMEOUT_MS });
+        while b.running {
+            let e : Event = window::next_event() ?? break;
+            input::window_event(b, e);
+        }
+
+        web::spin();
+        while true {
+            let e : WebEvent = web::next_event() ?? break;
+            input::web_event(b, e);
+        }
+        video::tick(b);
+
+        let now : f64 = window::time();
+        let dt : f32 = (now - last) as f32;
+        last = now;
+        animating = step_animations(b, dt);
+
+        if capture_frames > 0 {
+            b.dirty = true;
+        }
+        if b.dirty or animating {
+            draw::frame(b);
+            b.dirty = false;
+            if capture_frames > 0 {
+                capture_frames -= 1;
+                if capture_frames == 0 {
+                    b.running = false;
+                }
+            }
+        }
+    }
+    web::shutdown();
+}
+
+// Whole seconds from text ("8" -> 8.0); 5 if it is not a number.
+fn seconds(text : str) -> f64 {
+    let mut value : f64 = 0.0;
+    for i in 0..text.len() {
+        let c : u8 = text[i];
+        if c < '0' as u8 or c > '9' as u8 {
+            return 5.0;
+        }
+        value = value * 10.0 + (c - '0' as u8) as f64;
+    }
+    value
+}
+
+// Advances hover effects and the like; true while anything still moves.
+fn step_animations(mut b : Browser, dt : f32) -> bool {
+    let mut moving : bool = false;
+    for i in 0..b.tabs.len() {
+        if b.tabs[i].hover.step(dt) {
+            moving = true;
+        }
+        if b.tabs[i].loading {
+            moving = true;           // the spinner turns
+        }
+    }
+    moving
+}

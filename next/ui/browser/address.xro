@@ -1,0 +1,111 @@
+// browser::address — turning what the user typed into a URL.
+
+use import std::env;
+
+// "example.com"      -> "https://example.com"
+// "localhost:8080"   -> "http://localhost:8080"
+// "/home/me/a.html"  -> "file:///home/me/a.html"
+// "two words", "rust" -> a web search
+public fn from_input(input : str) -> str {
+    let text : str = trim(input);
+    if text.len() == 0 {
+        return "about:blank";
+    }
+    if has_scheme(text) {
+        return text;
+    }
+    if text[0] == '/' as u8 {
+        return f"file://{text}";
+    }
+    if text[0] == '~' as u8 {
+        let home : str = env::var("HOME") ?? "";
+        return f"file://{home}{text[1..text.len()]}";
+    }
+    if starts_with(text, "localhost") or starts_with(text, "127.0.0.1") {
+        return f"http://{text}";
+    }
+    if contains(text, ' ' as u8) or not contains(text, '.' as u8) {
+        return search_url(text);
+    }
+    f"https://{text}"
+}
+
+// TODO(settings): engine choice from ~/.config/lumiweb/search.txt like the first LumiWeb.
+public fn search_url(query : str) -> str = f"https://duckduckgo.com/?q={encode_query(query)}";
+
+// What to show in the address bar for a URL (no "https://", no trailing "/").
+public fn display(url : str) -> str {
+    let mut start : usize = 0;
+    if starts_with(url, "https://") {
+        start = 8;
+    } elif starts_with(url, "http://") {
+        start = 7;
+    }
+    let mut end : usize = url.len();
+    if end > start + 1 and url[end - 1] == '/' as u8 {
+        end -= 1;
+    }
+    url[start..end]
+}
+
+fn has_scheme(text : str) -> bool {
+    // scheme = letters followed by ':' — "about:", "file:", "https:"…
+    for i in 0..text.len() {
+        let c : u8 = text[i];
+        if c == ':' as u8 {
+            return i > 0 and not (i + 1 < text.len() and text[i + 1] >= '0' as u8 and text[i + 1] <= '9' as u8);
+        }
+        let letter : bool = (c >= 'a' as u8 and c <= 'z' as u8) or (c >= 'A' as u8 and c <= 'Z' as u8);
+        if not letter {
+            return false;
+        }
+    }
+    false
+}
+
+// Percent-encoding for a query string.
+fn encode_query(text : str) -> str {
+    let hex : str = "0123456789ABCDEF";
+    let mut out : str = "";
+    for i in 0..text.len() {
+        let c : u8 = text[i];
+        let plain : bool = (c >= 'a' as u8 and c <= 'z' as u8) or (c >= 'A' as u8 and c <= 'Z' as u8)
+            or (c >= '0' as u8 and c <= '9' as u8) or c == '-' as u8 or c == '_' as u8 or c == '.' as u8;
+        if plain {
+            out = f"{out}{text[i..i + 1]}";
+        } elif c == ' ' as u8 {
+            out = f"{out}+";
+        } else {
+            let hi : usize = (c >> 4) as usize;
+            let lo : usize = (c & 15) as usize;
+            out = f"{out}%{hex[hi..hi + 1]}{hex[lo..lo + 1]}";
+        }
+    }
+    out
+}
+
+public fn starts_with(text : str, prefix : str) -> bool =
+    text.len() >= prefix.len() and text[0..prefix.len()] == prefix;
+
+fn contains(text : str, byte : u8) -> bool {
+    for i in 0..text.len() {
+        if text[i] == byte {
+            return true;
+        }
+    }
+    false
+}
+
+public fn trim(text : str) -> str {
+    let mut start : usize = 0;
+    let mut end : usize = text.len();
+    while start < end and is_space(text[start]) {
+        start += 1;
+    }
+    while end > start and is_space(text[end - 1]) {
+        end -= 1;
+    }
+    text[start..end]
+}
+
+fn is_space(c : u8) -> bool = c == ' ' as u8 or c == '\t' as u8 or c == '\n' as u8 or c == '\r' as u8;

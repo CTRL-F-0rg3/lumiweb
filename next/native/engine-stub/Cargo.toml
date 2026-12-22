@@ -1,0 +1,12 @@
+[package]
+name = "lumi-engine-stub"
+version = "0.1.0"
+edition = "2021"
+description = "Placeholder engine: draws a test pattern, for working on the UI without a real engine"
+
+[lib]
+name = "lumi_engine_stub"
+crate-type = ["cdylib"]
+
+[dependencies]
+lumi-engine-common = { path = "../engine-common" }

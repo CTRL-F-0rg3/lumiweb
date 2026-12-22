@@ -1,0 +1,54 @@
+// browser::theme — colours and sizes of the browser chrome, in one place.
+//
+// Palette taken from the first LumiWeb (purple night + blue accent).
+// TODO(ui): load from ~/.config/lumiweb/theme so theme_engine can drive it.
+
+use import gfx::color;
+use import gfx::color::Color;
+
+// --- sizes (logical px) ------------------------------------------------------------
+public const SIDEBAR_WIDTH : f32 = 60.0;
+public const TOOLBAR_HEIGHT : f32 = 48.0;
+public const CONTENT_MARGIN : f32 = 8.0;
+public const CONTENT_RADIUS : f32 = 12.0;
+public const WINDOW_RADIUS : f32 = 14.0;      // corners of the (non-maximised) window
+public const TAB_SIZE : f32 = 40.0;           // square tile of one tab icon
+public const TAB_GAP : f32 = 6.0;
+public const TAB_RADIUS : f32 = 11.0;
+public const FAVICON_SIZE : f32 = 20.0;
+public const BUTTON_SIZE : f32 = 32.0;
+public const BUTTON_RADIUS : f32 = 9.0;
+public const URLBAR_HEIGHT : f32 = 34.0;
+public const URLBAR_RADIUS : f32 = 10.0;
+public const RESIZE_BORDER : f32 = 5.0;       // grab area for resizing the frameless window
+public const FONT_SIZE : f32 = 14.0;
+public const SMALL_FONT_SIZE : f32 = 12.0;
+
+// How web pages are coloured: one of web::SCHEME_* (see browser/web.xro).
+public const PAGE_SCHEME : u32 = 2;           // force dark
+
+// Font indices in the canvas (in the order they are added in state::new).
+public const FONT_UI : usize = 0;
+
+// --- colours -----------------------------------------------------------------------
+public fn background() -> Color = color::hex(0x0d0816);
+public fn sidebar() -> Color = color::hex(0x120a1c);
+public fn toolbar() -> Color = color::hex(0x170d26);
+public fn surface() -> Color = color::hex(0x1f1433);
+public fn surface_hover() -> Color = color::hex_alpha(0xffffff, 0.08);
+public fn surface_active() -> Color = color::hex_alpha(0xffffff, 0.14);
+public fn border() -> Color = color::hex_alpha(0xffffff, 0.08);
+public fn text() -> Color = color::hex(0xf2eefa);
+public fn text_dim() -> Color = color::hex_alpha(0xf2eefa, 0.55);
+public fn icon() -> Color = color::hex(0xc9c2d9);
+public fn icon_disabled() -> Color = color::hex_alpha(0xc9c2d9, 0.3);
+public fn accent() -> Color = color::hex(0x4a90e2);
+public fn accent_2() -> Color = color::hex(0x6a4bc4);
+public fn selection() -> Color = color::hex_alpha(0x4a90e2, 0.35);
+public fn shadow() -> Color = color::hex_alpha(0x000000, 0.45);
+public fn tooltip() -> Color = color::hex(0x2a1d42);
+
+// Window buttons (macOS style, as in the first LumiWeb).
+public fn close_button() -> Color = color::hex(0xff5f56);
+public fn minimize_button() -> Color = color::hex(0xffbd2e);
+public fn maximize_button() -> Color = color::hex(0x27c93f);

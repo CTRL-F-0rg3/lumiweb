@@ -1,0 +1,63 @@
+// gfx::texture — images on the GPU.
+//
+//   let icon : Texture = texture::load_image("/usr/share/icons/.../web.png")?;
+//   canvas.image(icon, rect, 6.0, 1.0);
+
+use import lumigfx;
+
+public const FORMAT_RGBA8 : u32 = 1;   // premultiplied RGBA, 4 bytes per pixel
+public const FORMAT_R8 : u32 = 2;      // one coverage byte per pixel
+
+public struct Texture {
+    public handle : u32,
+    public width : u32,
+    public height : u32,
+}
+
+public fn create(width : u32, height : u32, format : u32) -> Texture ! str {
+    let handle : u32 = lumigfx::lg_texture_create(width, height, format);
+    if handle == 0 {
+        fail f"{lumigfx::lg_last_error()}";
+    }
+    Texture { handle, width, height }
+}
+
+// Decodes an image file (PNG, ICO, JPEG, WebP, GIF, BMP) and uploads it.
+public fn load_image(path : str) -> Texture ! str {
+    let image : u32 = lumigfx::lg_image_load(path, path.len());
+    if image == 0 {
+        fail f"{lumigfx::lg_last_error()}";
+    }
+    upload_image(image)?
+}
+
+// Same for encoded bytes already in memory (e.g. a favicon from the engine).
+public fn decode_image(data : usize, len : usize) -> Texture ! str {
+    let image : u32 = lumigfx::lg_image_decode(data, len);
+    if image == 0 {
+        fail f"{lumigfx::lg_last_error()}";
+    }
+    upload_image(image)?
+}
+
+fn upload_image(image : u32) -> Texture ! str {
+    let width : u32 = lumigfx::lg_image_width(image);
+    let height : u32 = lumigfx::lg_image_height(image);
+    let tex : Texture = create(width, height, FORMAT_RGBA8) catch {
+        lumigfx::lg_image_free(image);
+        fail "cannot create a texture for the image";
+    };
+    lumigfx::lg_texture_write(tex.handle, 0, 0, width, height, lumigfx::lg_image_pixels(image), width * 4);
+    lumigfx::lg_image_free(image);
+    tex
+}
+
+impl Texture {
+    // Uploads raw pixels (`bytes_per_row` bytes per row) into a part of the texture.
+    public fn write(self, x : u32, y : u32, width : u32, height : u32, data : usize, bytes_per_row : u32) -> bool =
+        lumigfx::lg_texture_write(self.handle, x, y, width, height, data, bytes_per_row) != 0;
+
+    public fn destroy(self) -> unit {
+        lumigfx::lg_texture_destroy(self.handle);
+    }
+}

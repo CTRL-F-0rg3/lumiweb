@@ -1,0 +1,86 @@
+// lumigfx — raw bindings to next/native/lumigfx (Rust: wgpu + winit).
+//
+// This is the lowest layer. Application code should use `gfx::*` instead, which wraps
+// these calls in safe xore types. Rules of this ABI (see native/lumigfx/src/lib.rs):
+//   * strings go in as (text, text.len()) — never rely on a trailing zero byte,
+//   * returned `str` values live only until the next call returning a string:
+//     copy them at once with f"{...}",
+//   * handles are u32, 0 = none / error (lg_last_error() says why),
+//   * addresses of memory are `usize`.
+
+// --- lifecycle ---------------------------------------------------------------------
+public extern fn lg_init() -> u32;                      // ABI version, 0 = failure
+public extern fn lg_time() -> f64;                      // seconds since lg_init
+public extern fn lg_last_error() -> str;
+public extern fn lg_wake() -> unit;
+public extern fn lg_wake_callback() -> usize;           // address of lg_wake, for other libraries
+
+// --- events ------------------------------------------------------------------------
+public extern fn lg_pump(timeout_ms : i32) -> unit;     // -1 = wait for an event
+public extern fn lg_event_next() -> i32;                // kind, 0 = queue empty
+public extern fn lg_event_window() -> u32;
+public extern fn lg_event_x() -> f32;
+public extern fn lg_event_y() -> f32;
+public extern fn lg_event_dx() -> f32;
+public extern fn lg_event_dy() -> f32;
+public extern fn lg_event_button() -> i32;
+public extern fn lg_event_key() -> i32;
+public extern fn lg_event_codepoint() -> u32;
+public extern fn lg_event_mods() -> u32;
+public extern fn lg_event_repeat() -> u32;
+public extern fn lg_event_width() -> u32;
+public extern fn lg_event_height() -> u32;
+public extern fn lg_event_scale() -> f32;
+public extern fn lg_event_text() -> str;
+
+// --- windows -----------------------------------------------------------------------
+public extern fn lg_window_open(title : str, title_len : usize, width : u32, height : u32, flags : u32) -> u32;
+public extern fn lg_window_close(window : u32) -> unit;
+public extern fn lg_window_width(window : u32) -> u32;
+public extern fn lg_window_height(window : u32) -> u32;
+public extern fn lg_window_scale(window : u32) -> f32;
+public extern fn lg_window_is_maximized(window : u32) -> u32;
+public extern fn lg_window_request_redraw(window : u32) -> unit;
+public extern fn lg_window_drag(window : u32) -> unit;
+public extern fn lg_window_drag_resize(window : u32, edge : i32) -> unit;
+public extern fn lg_window_minimize(window : u32) -> unit;
+public extern fn lg_window_toggle_maximize(window : u32) -> unit;
+public extern fn lg_window_set_cursor(window : u32, cursor : i32) -> unit;
+public extern fn lg_window_set_title(window : u32, title : str, title_len : usize) -> unit;
+public extern fn lg_window_capture(window : u32, path : str, path_len : usize) -> unit;   // next frame -> PNG
+
+// --- GPU ---------------------------------------------------------------------------
+public extern fn lg_texture_create(width : u32, height : u32, format : u32) -> u32;
+public extern fn lg_texture_write(texture : u32, x : u32, y : u32, width : u32, height : u32, data : usize, bytes_per_row : u32) -> u32;
+public extern fn lg_texture_destroy(texture : u32) -> unit;
+public extern fn lg_pipeline_create(wgsl : str, wgsl_len : usize, layout : str, layout_len : usize) -> u32;
+public extern fn lg_frame_begin(window : u32, r : f32, g : f32, b : f32, a : f32) -> u32;
+public extern fn lg_frame_scissor(window : u32, x : u32, y : u32, width : u32, height : u32) -> unit;
+public extern fn lg_frame_scissor_reset(window : u32) -> unit;
+public extern fn lg_frame_draw(window : u32, pipeline : u32, texture : u32, vertices : usize, byte_len : usize, vertex_count : u32) -> unit;
+public extern fn lg_frame_end(window : u32) -> unit;
+
+// --- fonts -------------------------------------------------------------------------
+public extern fn lg_font_find(family : str, family_len : usize, weight : u32, italic : u32) -> str;
+public extern fn lg_font_load(path : str, path_len : usize) -> u32;
+public extern fn lg_font_ascent(font : u32, size : f32) -> f32;
+public extern fn lg_font_descent(font : u32, size : f32) -> f32;
+public extern fn lg_font_line_gap(font : u32, size : f32) -> f32;
+public extern fn lg_font_has_glyph(font : u32, codepoint : u32) -> u32;
+public extern fn lg_font_advance(font : u32, codepoint : u32, size : f32) -> f32;
+public extern fn lg_font_kern(font : u32, a : u32, b : u32, size : f32) -> f32;
+public extern fn lg_glyph_raster(font : u32, codepoint : u32, size : f32) -> u32;
+public extern fn lg_glyph_width() -> u32;
+public extern fn lg_glyph_height() -> u32;
+public extern fn lg_glyph_left() -> f32;
+public extern fn lg_glyph_top() -> f32;
+public extern fn lg_glyph_advance() -> f32;
+public extern fn lg_glyph_pixels() -> usize;
+
+// --- images ------------------------------------------------------------------------
+public extern fn lg_image_load(path : str, path_len : usize) -> u32;
+public extern fn lg_image_decode(data : usize, len : usize) -> u32;
+public extern fn lg_image_width(image : u32) -> u32;
+public extern fn lg_image_height(image : u32) -> u32;
+public extern fn lg_image_pixels(image : u32) -> usize;
+public extern fn lg_image_free(image : u32) -> unit;

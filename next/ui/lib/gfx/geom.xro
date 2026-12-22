@@ -1,0 +1,42 @@
+// gfx::geom — rectangles in logical pixels (1 logical px = `scale` physical px).
+
+public struct Rect {
+    public x : f32,
+    public y : f32,
+    public w : f32,
+    public h : f32,
+}
+
+public fn rect(x : f32, y : f32, w : f32, h : f32) -> Rect = Rect { x, y, w, h };
+
+impl Rect {
+    public fn right(self) -> f32 = self.x + self.w;
+    public fn bottom(self) -> f32 = self.y + self.h;
+    public fn center_x(self) -> f32 = self.x + self.w / 2.0;
+    public fn center_y(self) -> f32 = self.y + self.h / 2.0;
+
+    public fn contains(self, px : f32, py : f32) -> bool =
+        px >= self.x and px < self.x + self.w and py >= self.y and py < self.y + self.h;
+
+    // Shrinks the rectangle by `d` on every side (grows it for negative `d`).
+    public fn inset(self, d : f32) -> Rect = Rect { x: self.x + d, y: self.y + d, w: self.w - 2.0 * d, h: self.h - 2.0 * d };
+
+    public fn offset(self, dx : f32, dy : f32) -> Rect = Rect { x: self.x + dx, y: self.y + dy, ..self };
+
+    // A `w` x `h` rectangle centred inside this one.
+    public fn centered(self, w : f32, h : f32) -> Rect =
+        Rect { x: self.x + (self.w - w) / 2.0, y: self.y + (self.h - h) / 2.0, w, h };
+
+    // The overlap of two rectangles (zero-sized when they do not touch).
+    public fn intersect(self, other : Rect) -> Rect {
+        let x0 : f32 = max_f(self.x, other.x);
+        let y0 : f32 = max_f(self.y, other.y);
+        let x1 : f32 = min_f(self.right(), other.right());
+        let y1 : f32 = min_f(self.bottom(), other.bottom());
+        Rect { x: x0, y: y0, w: max_f(x1 - x0, 0.0), h: max_f(y1 - y0, 0.0) }
+    }
+}
+
+public fn min_f(a : f32, b : f32) -> f32 = if a < b { a } else { b };
+public fn max_f(a : f32, b : f32) -> f32 = if a > b { a } else { b };
+public fn clamp_f(v : f32, lo : f32, hi : f32) -> f32 = min_f(max_f(v, lo), hi);

@@ -1,0 +1,104 @@
+// gfx::shader — the one WGSL shader behind every Canvas draw.
+//
+// A single "uber-shader" keeps the whole UI in very few draw calls: shapes, images
+// and text share one vertex format and are told apart by `params.x` (the mode).
+//
+// Vertex (22 × f32 = 88 bytes), positions in logical pixels:
+//   pos     f32x2   where the vertex is
+//   uv      f32x2   texture coordinate (modes 1, 2)
+//   local   f32x2   position relative to the shape's centre, in the shape's own axes
+//   shape   f32x4   half width, half height, corner radius, border width
+//   color   f32x4   fill / tint, premultiplied
+//   border  f32x4   border colour, premultiplied
+//   params  f32x4   mode, blur, unused, unused
+//
+// Modes: 0 = shape (rounded rectangle; with blur > 0 a soft shadow),
+//        1 = image (RGBA texture × tint, clipped to the rounded shape),
+//        2 = glyph (R8 coverage texture × colour).
+
+public const LAYOUT : str = "f32x2 f32x2 f32x2 f32x4 f32x4 f32x4 f32x4";
+public const FLOATS_PER_VERTEX : usize = 22;
+
+public const MODE_SHAPE : f32 = 0.0;
+public const MODE_IMAGE : f32 = 1.0;
+public const MODE_GLYPH : f32 = 2.0;
+
+public const UI : str = "
+struct Globals { viewport : vec4<f32> }   // width px, height px, scale, time
+@group(0) @binding(0) var<uniform> globals : Globals;
+@group(1) @binding(0) var tex : texture_2d<f32>;
+@group(1) @binding(1) var samp : sampler;
+
+struct VertexIn {
+    @location(0) pos : vec2<f32>,
+    @location(1) uv : vec2<f32>,
+    @location(2) local : vec2<f32>,
+    @location(3) shape : vec4<f32>,
+    @location(4) color : vec4<f32>,
+    @location(5) border : vec4<f32>,
+    @location(6) params : vec4<f32>,
+}
+
+struct VertexOut {
+    @builtin(position) clip : vec4<f32>,
+    @location(0) uv : vec2<f32>,
+    @location(1) local : vec2<f32>,
+    @location(2) shape : vec4<f32>,
+    @location(3) color : vec4<f32>,
+    @location(4) border : vec4<f32>,
+    @location(5) params : vec4<f32>,
+}
+
+@vertex
+fn vs_main(v : VertexIn) -> VertexOut {
+    let px = v.pos * globals.viewport.z;
+    var out : VertexOut;
+    out.clip = vec4<f32>(px.x / globals.viewport.x * 2.0 - 1.0, 1.0 - px.y / globals.viewport.y * 2.0, 0.0, 1.0);
+    out.uv = v.uv;
+    out.local = v.local;
+    out.shape = v.shape;
+    out.color = v.color;
+    out.border = v.border;
+    out.params = v.params;
+    return out;
+}
+
+// Signed distance to a rounded rectangle centred at 0 (negative inside).
+fn rounded_rect(p : vec2<f32>, half : vec2<f32>, radius : f32) -> f32 {
+    let r = min(radius, min(half.x, half.y));
+    let q = abs(p) - half + vec2<f32>(r, r);
+    return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+@fragment
+fn fs_main(in : VertexOut) -> @location(0) vec4<f32> {
+    // Sampled before any branch: WGSL requires uniform control flow for textureSample.
+    let texel = textureSample(tex, samp, in.uv);
+    let mode = in.params.x;
+
+    if (mode > 1.5) {
+        return in.color * texel.r;
+    }
+
+    // One physical pixel, in logical units: the anti-aliasing width.
+    let aa = 1.0 / globals.viewport.z;
+    let d = rounded_rect(in.local, in.shape.xy, in.shape.z);
+    let coverage = clamp(0.5 - d / aa, 0.0, 1.0);
+
+    if (mode > 0.5) {
+        return texel * in.color * coverage;
+    }
+
+    let blur = in.params.y;
+    if (blur > 0.0) {
+        return in.color * (1.0 - smoothstep(-blur, blur, d));
+    }
+
+    let border_width = in.shape.w;
+    if (border_width > 0.0) {
+        let inside = clamp(0.5 - (d + border_width) / aa, 0.0, 1.0);
+        return mix(in.border, in.color, inside) * coverage;
+    }
+    return in.color * coverage;
+}
+";

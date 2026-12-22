@@ -1,0 +1,274 @@
+// browser::input — what window events and engine events do to the browser.
+
+use import gfx::window;
+use import gfx::window::Event;
+use crate::browser::address;
+use crate::browser::layout::Hit;
+use crate::browser::layout::Layout;
+use crate::browser::state::Browser;
+use crate::browser::text_field;
+use crate::browser::video;
+use crate::browser::web;
+use crate::browser::web::WebEvent;
+
+// --- window events -------------------------------------------------------------------
+
+public fn window_event(mut b : Browser, e : Event) -> unit {
+    let kind : i32 = e.kind;
+    if kind == window::CLOSE_REQUESTED {
+        b.running = false;
+    } elif kind == window::RESIZED or kind == window::SCALE_CHANGED {
+        b.sync_view_size();
+        b.dirty = true;
+    } elif kind == window::REDRAW or kind == window::FOCUS {
+        b.dirty = true;
+    } elif kind == window::MOUSE_MOVE {
+        mouse_move(b, e);
+    } elif kind == window::MOUSE_LEAVE {
+        b.hovered = Hit::Nothing;
+        web::mouse_leave(b.active_view());
+        b.dirty = true;
+    } elif kind == window::MOUSE_DOWN {
+        mouse_down(b, e);
+    } elif kind == window::MOUSE_UP {
+        if video::mouse_up(b, e.x, e.y) {
+            // the film had this press
+        } elif b.pressed_on_page or b.mouse_on_page() {
+            page_mouse_button(b, e, false);
+        }
+        b.pressed_on_page = false;
+    } elif kind == window::WHEEL {
+        if b.mouse_on_page() {
+            let lay : Layout = b.layout();
+            let s : f32 = b.window.scale();
+            web::wheel(b.active_view(), e.dx * s, e.dy * s, (e.x - lay.content.x) * s, (e.y - lay.content.y) * s);
+        }
+    } elif kind == window::KEY_DOWN or kind == window::KEY_UP {
+        key(b, e);
+    } elif kind == window::TEXT {
+        if b.address.focused {
+            b.address.handle(e);
+            b.dirty = true;
+        } elif not video::text(b, e.text) {
+            web::text(b.active_view(), e.text);
+        }
+    }
+}
+
+fn mouse_move(mut b : Browser, e : Event) -> unit {
+    b.mouse_x = e.x;
+    b.mouse_y = e.y;
+    let lay : Layout = b.layout();
+    let hit : Hit = lay.hit(e.x, e.y, b.window.is_maximized());
+    if hit != b.hovered {
+        if b.hovered == Hit::Content {
+            web::mouse_leave(b.active_view());
+            b.status = "";
+        }
+        b.hovered = hit;
+        b.window.set_cursor(cursor_for(hit));
+        b.dirty = true;
+    }
+    for i in 0..b.tabs.len() {
+        let over : bool = hit == Hit::Tab(i) or hit == Hit::TabClose(i);
+        b.tabs[i].hover.set(if over { 1.0 } else { 0.0 });
+    }
+    if (hit == Hit::Content or b.video_drag != video::DRAG_NONE) and video::mouse_move(b, e.x, e.y) {
+        return;
+    }
+    if hit == Hit::Content or b.pressed_on_page {
+        let s : f32 = b.window.scale();
+        web::mouse_move(b.active_view(), (e.x - lay.content.x) * s, (e.y - lay.content.y) * s);
+    }
+}
+
+fn cursor_for(hit : Hit) -> i32 = match hit {
+    Hit::Address => window::CURSOR_TEXT,
+    Hit::Resize(edge) => resize_cursor(edge),
+    Hit::Content => window::CURSOR_DEFAULT,      // the page sets its own (CURSOR_CHANGED)
+    Hit::Drag => window::CURSOR_DEFAULT,
+    Hit::Nothing => window::CURSOR_DEFAULT,
+    _ => window::CURSOR_POINTER,
+};
+
+fn resize_cursor(edge : i32) -> i32 {
+    if edge == window::EDGE_N or edge == window::EDGE_S {
+        return window::CURSOR_NS_RESIZE;
+    }
+    if edge == window::EDGE_E or edge == window::EDGE_W {
+        return window::CURSOR_EW_RESIZE;
+    }
+    if edge == window::EDGE_NE or edge == window::EDGE_SW {
+        return window::CURSOR_NESW_RESIZE;
+    }
+    window::CURSOR_NWSE_RESIZE
+}
+
+fn mouse_down(mut b : Browser, e : Event) -> unit {
+    let hit : Hit = b.hovered;
+    let left : bool = e.button == window::BUTTON_LEFT;
+
+    // Mouse back/forward buttons work anywhere.
+    if e.button == window::BUTTON_BACK {
+        b.go_back();
+        return;
+    }
+    if e.button == window::BUTTON_FORWARD {
+        b.go_forward();
+        return;
+    }
+    if hit != Hit::Address and b.address.focused {
+        b.address.blur();
+        let url : str = b.tabs[b.active].url;
+        b.address.set_text(address::display(url));
+        b.dirty = true;
+    }
+
+    if hit == Hit::Content and video::mouse_down(b, e) {
+        return;
+    }
+
+    match hit {
+        Hit::Content => {
+            b.pressed_on_page = true;
+            web::set_focused(b.active_view(), true);
+            page_mouse_button(b, e, true);
+        }
+        Hit::Tab(i) => {
+            if e.button == window::BUTTON_MIDDLE {
+                b.close_tab(i);
+            } elif left {
+                b.activate(i);
+            }
+        }
+        Hit::TabClose(i) => if left { b.close_tab(i); },
+        Hit::NewTab => if left { b.open_tab(""); },
+        Hit::Back => if left { b.go_back(); },
+        Hit::Forward => if left { b.go_forward(); },
+        Hit::Reload => if left { b.reload(); },
+        Hit::Address => if left and not b.address.focused { b.focus_address(); },
+        Hit::Close => if left { b.running = false; },
+        Hit::Minimize => if left { b.window.minimize(); },
+        Hit::Maximize => if left { b.window.toggle_maximize(); },
+        Hit::Settings => {
+            // TODO(ui): settings panel; the old lumiweb-settings binary can be launched meanwhile.
+        }
+        Hit::Resize(edge) => if left { b.window.drag_resize(edge); },
+        Hit::Drag => if left { b.window.drag(); },
+        Hit::Nothing => {}
+    }
+    b.dirty = true;
+}
+
+fn page_mouse_button(mut b : Browser, e : Event, pressed : bool) -> unit {
+    let lay : Layout = b.layout();
+    let s : f32 = b.window.scale();
+    web::mouse_button(b.active_view(), e.button, pressed, (e.x - lay.content.x) * s, (e.y - lay.content.y) * s);
+}
+
+// Browser shortcuts first; then the address bar if focused; otherwise the page.
+fn key(mut b : Browser, e : Event) -> unit {
+    if e.kind == window::KEY_DOWN and shortcut(b, e) {
+        b.dirty = true;
+        return;
+    }
+    if b.address.focused {
+        let result : i32 = b.address.handle(e);
+        if result == text_field::SUBMITTED {
+            let typed : str = b.address.text;
+            b.load(typed);
+        } elif result == text_field::CANCELLED {
+            b.address.blur();
+            let url : str = b.tabs[b.active].url;
+            b.address.set_text(address::display(url));
+        }
+        b.dirty = true;
+        return;
+    }
+    if video::key(b, e) {
+        return;
+    }
+    web::key(b.active_view(), e.key, e.codepoint, e.mods, e.kind == window::KEY_DOWN);
+}
+
+fn shortcut(mut b : Browser, e : Event) -> bool {
+    if e.is_shortcut('t') {
+        b.open_tab("");
+    } elif e.is_shortcut('w') {
+        b.close_active_tab();
+    } elif e.is_shortcut('l') or e.key == window::KEY_F1 + 5 {        // Ctrl+L, F6
+        b.focus_address();
+    } elif e.is_shortcut('r') or e.key == window::KEY_F1 + 4 {        // Ctrl+R, F5
+        b.reload();
+    } elif e.is_shortcut('q') {
+        b.running = false;
+    } elif e.ctrl() and e.key == window::KEY_TAB {
+        b.next_tab(if e.shift() { -1 } else { 1 });
+    } elif e.alt() and e.key == window::KEY_ARROW_LEFT {
+        b.go_back();
+    } elif e.alt() and e.key == window::KEY_ARROW_RIGHT {
+        b.go_forward();
+    } else {
+        return false;
+    }
+    true
+}
+
+// --- engine events ---------------------------------------------------------------------
+
+public fn web_event(mut b : Browser, e : WebEvent) -> unit {
+    if e.kind == web::VIEW_OPENED {
+        b.adopt_view(e.view, e.text);
+        return;
+    }
+    let i : usize = b.tab_for_view(e.view) ?? return;
+    let is_active : bool = i == b.active;
+    let kind : i32 = e.kind;
+
+    if kind == web::FRAME_READY {
+        if is_active {
+            b.show_frame(false);
+        }
+    } elif kind == web::SCRIPT_RESULT {
+        video::on_probe(b, i, e);
+        return;
+    } elif kind == web::URL_CHANGED {
+        b.tabs[i].url = e.text;
+        video::on_url(b, i);
+        if is_active and not b.address.focused {
+            b.address.set_text(address::display(e.text));
+        }
+    } elif kind == web::TITLE_CHANGED {
+        b.tabs[i].title = e.text;
+        if is_active {
+            b.update_title();
+        }
+    } elif kind == web::LOAD_STARTED {
+        b.tabs[i].loading = true;
+        b.tabs[i].progress = 0.0;
+    } elif kind == web::LOAD_PROGRESS {
+        b.tabs[i].progress = e.value;
+    } elif kind == web::LOAD_FINISHED {
+        b.tabs[i].loading = false;
+    } elif kind == web::FAVICON_CHANGED {
+        b.tabs[i].update_favicon();
+    } elif kind == web::HISTORY_CHANGED {
+        let view : u32 = b.tabs[i].view;
+        b.tabs[i].can_go_back = web::can_go_back(view);
+        b.tabs[i].can_go_forward = web::can_go_forward(view);
+    } elif kind == web::CURSOR_CHANGED {
+        if is_active and b.mouse_on_page() {
+            b.window.set_cursor(e.value as i32);
+        }
+    } elif kind == web::CLOSE_REQUESTED {
+        b.close_tab(i);
+    } elif kind == web::STATUS_TEXT {
+        if is_active {
+            b.status = e.text;
+        }
+    } elif kind == web::CRASHED {
+        b.tabs[i].loading = false;
+        b.tabs[i].title = f"Karta uległa awarii: {e.text}";
+    }
+    b.dirty = true;
+}

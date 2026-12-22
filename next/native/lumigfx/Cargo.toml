@@ -1,0 +1,20 @@
+[package]
+name = "lumigfx"
+version = "0.1.0"
+edition = "2021"
+description = "Thin wgpu + winit wrapper with a flat C ABI, made to be called from xore"
+license = "MIT"
+
+[lib]
+name = "lumigfx"
+crate-type = ["cdylib"]
+
+[dependencies]
+wgpu = "30"
+winit = "0.30"
+pollster = "0.4"
+ab_glyph = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "ico", "jpeg", "webp", "gif", "bmp"] }
+
+[profile.release]
+debug = 1

@@ -1,0 +1,55 @@
+// gfx demo: the drawing primitives of lib/gfx in one window.
+// Build and run:  cd next/ui/examples/gfx_demo && xore run main.xore
+// Close it with the red dot.
+
+use import gfx::window;
+use import gfx::window::Window;
+use import gfx::window::Event;
+use import gfx::canvas::Canvas;
+use import gfx::color;
+use import gfx::geom;
+use import gfx::geom::Rect;
+use import gfx::text;
+use import gfx::text::Font;
+
+fn main() -> unit ! str {
+    window::init()?;
+    let win : Window = window::open("gfx demo", 900, 560, window::UNDECORATED)?;
+    let mut canvas : Canvas = Canvas::new(win)?;
+    let font : Font = text::load_system("sans-serif", 400)?;
+    let ui : usize = canvas.add_font(font);
+
+    let close : Rect = geom::rect(24.0, 24.0, 12.0, 12.0);
+    let mut frames : i32 = 0;
+    while true {
+        window::pump(16);
+        while true {
+            let e : Event = window::next_event() ?? break;
+            if e.kind == window::CLOSE_REQUESTED {
+                return;
+            }
+            if e.kind == window::MOUSE_DOWN {
+                if close.contains(e.x, e.y) {
+                    return;
+                }
+                win.drag();
+            }
+        }
+        if canvas.begin(color::hex(0x0c0e16)) {
+            canvas.fill(geom::rect(0.0, 0.0, 60.0, canvas.height), 0.0, color::hex(0x12141f));
+            canvas.circle(close.center_x(), close.center_y(), 6.0, color::hex(0xff5f57));
+
+            let card : Rect = geom::rect(120.0, 80.0, 300.0, 180.0);
+            canvas.shadow(card.offset(0.0, 6.0), 16.0, 20.0, color::hex_alpha(0x000000, 0.6));
+            canvas.fill_bordered(card, 16.0, color::hex(0x1b1e2e), 1.0, color::hex_alpha(0xffffff, 0.12));
+            canvas.text(ui, "LumiWeb — zażółć gęślą jaźń", 140.0, canvas.baseline(ui, 170.0, 18.0), 18.0, color::hex(0xe8e8f0));
+            canvas.text(ui, f"klatka {frames}", 140.0, 230.0, 12.0, color::hex_alpha(0xffffff, 0.5));
+
+            canvas.line(500.0, 100.0, 650.0, 220.0, 3.0, color::hex(0x7c5cff));
+            let t : f32 = window::time() as f32;
+            canvas.arc(720.0, 160.0, 30.0, t * 4.0, t * 4.0 + 4.5, 3.0, color::hex(0x5ce1e6));
+            canvas.end();
+            frames += 1;
+        }
+    }
+}

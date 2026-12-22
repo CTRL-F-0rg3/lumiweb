@@ -1,0 +1,56 @@
+// gfx::anim — smooth values for hover effects, sliding panels, fades.
+//
+//   let mut hover : Anim = anim::new(0.0, 18.0);
+//   hover.set(if mouse_over { 1.0 } else { 0.0 });
+//   if hover.step(dt) { window.request_redraw(); }      // still moving
+//   let bg : Color = color::mix(idle, hot, hover.value);
+
+public struct Anim {
+    public value : f32,
+    public target : f32,
+    // How fast `value` follows `target`: about 1/speed seconds to get most of the way.
+    public speed : f32,
+}
+
+public fn new(value : f32, speed : f32) -> Anim = Anim { value, target: value, speed };
+
+impl Anim {
+    public fn set(mut self, target : f32) -> unit {
+        self.target = target;
+    }
+
+    // Jumps straight to a value, without animating.
+    public fn snap(mut self, value : f32) -> unit {
+        self.value = value;
+        self.target = value;
+    }
+
+    public fn is_moving(self) -> bool = self.value != self.target;
+
+    // Advances by `dt` seconds. Returns true while the value is still moving.
+    public fn step(mut self, dt : f32) -> bool {
+        if self.value == self.target {
+            return false;
+        }
+        // Exponential approach: frame-rate independent, never overshoots.
+        let k : f32 = self.speed * dt;
+        let factor : f32 = 1.0 - 1.0 / (1.0 + k + k * k * 0.5 + k * k * k / 6.0);
+        self.value += (self.target - self.value) * factor;
+        let diff : f32 = self.target - self.value;
+        if diff < 0.001 and diff > -0.001 {
+            self.value = self.target;
+        }
+        true
+    }
+}
+
+// Easing curves for t in 0..1.
+public fn ease_out_cubic(t : f32) -> f32 {
+    let u : f32 = 1.0 - t;
+    1.0 - u * u * u
+}
+
+public fn ease_in_out(t : f32) -> f32 = if t < 0.5 { 4.0 * t * t * t } else {
+    let u : f32 = -2.0 * t + 2.0;
+    1.0 - u * u * u / 2.0
+};

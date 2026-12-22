@@ -1,0 +1,275 @@
+// gfx::text — fonts: loading, metrics and the glyph cache.
+//
+// Text is drawn through the canvas, which owns the fonts:
+//
+//   let mut font : Font = text::load_system("sans-serif", 400)?;
+//   font.add_fallback("Noto Sans CJK JP");
+//   let ui : usize = canvas.add_font(font);
+//   canvas.text(ui, "Zażółć gęślą jaźń", 12.0, 30.0, 14.0, theme.text);
+//   let w : f32 = canvas.measure(ui, "Hello", 14.0);
+//
+// Glyphs are rasterised by lumigfx at the real (physical) pixel size, so text stays
+// sharp on HiDPI screens, and kept in one R8 atlas texture. When the atlas is full
+// it is cleared and filled again with what is in use.
+
+use import lumigfx;
+use import gfx::texture;
+use import gfx::texture::Texture;
+
+extern fn malloc(size : usize) -> usize;
+extern fn calloc(count : usize, size : usize) -> usize;
+extern fn free(address : usize) -> unit;
+extern fn memset(address : usize, value : i32, size : usize) -> usize;
+
+const ATLAS_SIZE : u32 = 1024;
+const ATLAS_PADDING : u32 = 1;
+// Cache index: open addressing, power of two. Cleared when 70% full.
+const INDEX_SLOTS : usize = 8192;
+const INDEX_LIMIT : usize = 5700;
+
+// One rasterised glyph in the atlas. Metrics are physical pixels.
+public struct Glyph {
+    public codepoint : u32,
+    public size_key : u32,
+    public face : u32,
+    public x : u32,
+    public y : u32,
+    public w : u32,
+    public h : u32,
+    public left : f32,
+    public top : f32,
+    public advance : f32,
+}
+
+public struct Font {
+    // The main font first, then fallbacks for characters it does not have.
+    faces : [u32],
+    public atlas : Texture,
+    // Shelf packing: glyphs are placed left to right in rows ("shelves").
+    shelf_x : u32,
+    shelf_y : u32,
+    shelf_h : u32,
+    glyphs : [Glyph],
+    // `INDEX_SLOTS` i32 values: index into `glyphs`, -1 = empty.
+    index : usize,
+}
+
+// Loads a font file.
+public fn load(path : str) -> Font ! str {
+    let face : u32 = lumigfx::lg_font_load(path, path.len());
+    if face == 0 {
+        fail f"{lumigfx::lg_last_error()}";
+    }
+    let atlas : Texture = texture::create(ATLAS_SIZE, ATLAS_SIZE, texture::FORMAT_R8)?;
+    let index : usize = malloc(INDEX_SLOTS * 4);
+    memset(index, 255, INDEX_SLOTS * 4);         // all bytes 0xff = -1 in every slot
+    Font { faces: [face], atlas, shelf_x: 0, shelf_y: 0, shelf_h: 0, glyphs: [], index }
+}
+
+// Loads the system font for a family name ("sans-serif", "monospace", "Inter"…);
+// `weight` is a CSS weight (400 regular, 600 semibold, 700 bold).
+public fn load_system(family : str, weight : u32) -> Font ! str {
+    let path : str = find_system(family, weight);
+    if path.len() == 0 {
+        fail f"no system font for {family}";
+    }
+    load(path)?
+}
+
+// Path of the best matching system font, or "".
+public fn find_system(family : str, weight : u32) -> str = f"{lumigfx::lg_font_find(family, family.len(), weight, 0)}";
+
+// Decodes one UTF-8 character at `i` and moves `i` past it. Bad bytes give U+FFFD.
+public fn next_char(text : str, mut i : usize) -> u32 {
+    let b0 : u32 = text[i] as u32;
+    if b0 < 0x80 {
+        i += 1;
+        return b0;
+    }
+    let count : usize = if b0 >= 0xf0 { 4 } elif b0 >= 0xe0 { 3 } elif b0 >= 0xc0 { 2 } else { 1 };
+    if count == 1 or i + count > text.len() {
+        i += 1;
+        return 0xfffd;
+    }
+    let mut cp : u32 = if count == 4 { b0 & 0x07 } elif count == 3 { b0 & 0x0f } else { b0 & 0x1f };
+    for k in 1..count {
+        cp = (cp << 6) | (text[i + k] as u32 & 0x3f);
+    }
+    i += count;
+    cp
+}
+
+impl Font {
+    // Adds a font used for characters the earlier ones lack (emoji, CJK…).
+    // Returns false if no such font was found.
+    public fn add_fallback(mut self, family : str) -> bool {
+        let path : str = find_system(family, 400);
+        if path.len() == 0 {
+            return false;
+        }
+        let face : u32 = lumigfx::lg_font_load(path, path.len());
+        if face == 0 {
+            return false;
+        }
+        self.faces.push(face);
+        true
+    }
+
+    // Distance from the baseline to the top of tall letters, logical px.
+    public fn ascent(self, size : f32) -> f32 = lumigfx::lg_font_ascent(self.faces[0], size);
+    // Distance from the baseline down (positive), logical px.
+    public fn descent(self, size : f32) -> f32 = 0.0 - lumigfx::lg_font_descent(self.faces[0], size);
+    public fn line_height(self, size : f32) -> f32 =
+        self.ascent(size) + self.descent(size) + lumigfx::lg_font_line_gap(self.faces[0], size);
+
+    // Baseline y that centres one line of text vertically on `center_y`.
+    public fn baseline_for_center(self, center_y : f32, size : f32) -> f32 =
+        center_y + (self.ascent(size) - self.descent(size)) / 2.0;
+
+    // Width of `text` in logical pixels.
+    public fn measure(self, text : str, size : f32, scale : f32) -> f32 {
+        let mut width : f32 = 0.0;
+        let mut i : usize = 0;
+        let mut previous : u32 = 0;
+        while i < text.len() {
+            let cp : u32 = next_char(text, i);
+            let face : u32 = self.face_for(cp);
+            if previous != 0 {
+                width += lumigfx::lg_font_kern(face, previous, cp, size);
+            }
+            width += lumigfx::lg_font_advance(face, cp, size * scale) / scale;
+            previous = cp;
+        }
+        width
+    }
+
+    // Number of bytes of `text` that fit in `max_width` (whole characters only).
+    public fn fit(self, text : str, size : f32, scale : f32, max_width : f32) -> usize {
+        let mut width : f32 = 0.0;
+        let mut i : usize = 0;
+        while i < text.len() {
+            let start : usize = i;
+            let cp : u32 = next_char(text, i);
+            width += lumigfx::lg_font_advance(self.face_for(cp), cp, size * scale) / scale;
+            if width > max_width {
+                return start;
+            }
+        }
+        text.len()
+    }
+
+    // Kerning between two characters at a physical size.
+    public fn kern(self, a : u32, b : u32, size_px : f32) -> f32 = lumigfx::lg_font_kern(self.face_for(b), a, b, size_px);
+
+    // The cached glyph for a character at a physical pixel size, rasterising and
+    // uploading it to the atlas on first use. `none` if it cannot be drawn at all.
+    public fn lookup(mut self, cp : u32, size_px : f32) -> Glyph? {
+        let face : u32 = self.face_for(cp);
+        let slot : i32 = self.glyph(face, cp, size_px);
+        if slot < 0 {
+            return none;
+        }
+        some(self.glyphs[slot as usize])
+    }
+
+    public fn atlas_size(self) -> f32 = ATLAS_SIZE as f32;
+
+    // --- glyph cache -----------------------------------------------------------------
+
+    fn face_for(self, cp : u32) -> u32 {
+        for face in self.faces {
+            if lumigfx::lg_font_has_glyph(face, cp) != 0 {
+                return face;
+            }
+        }
+        self.faces[0]
+    }
+
+    // Index of the glyph in `glyphs`, rasterising it if needed; -1 if impossible.
+    fn glyph(mut self, face : u32, cp : u32, size_px : f32) -> i32 {
+        let size_key : u32 = (size_px * 4.0 + 0.5) as u32;
+        let mask : u64 = (INDEX_SLOTS - 1) as u64;
+        let mut slot : u64 = ((cp as u64 * 2654435761) ^ (size_key as u64 * 40503) ^ (face as u64 * 97)) & mask;
+        while true {
+            let found : i32 = self.index_get(slot as usize);
+            if found < 0 {
+                break;
+            }
+            let g : Glyph = self.glyphs[found as usize];
+            if g.codepoint == cp and g.size_key == size_key and g.face == face {
+                return found;
+            }
+            slot = (slot + 1) & mask;
+        }
+        if self.glyphs.len() >= INDEX_LIMIT {
+            self.clear_cache();
+            return self.glyph(face, cp, size_px);
+        }
+        self.add_glyph(face, cp, size_px, size_key, slot as usize)
+    }
+
+    fn add_glyph(mut self, face : u32, cp : u32, size_px : f32, size_key : u32, slot : usize) -> i32 {
+        if lumigfx::lg_glyph_raster(face, cp, size_px) == 0 {
+            return -1;
+        }
+        let w : u32 = lumigfx::lg_glyph_width();
+        let h : u32 = lumigfx::lg_glyph_height();
+        let mut x : u32 = 0;
+        let mut y : u32 = 0;
+        if w > 0 {
+            if w + ATLAS_PADDING > ATLAS_SIZE or h + ATLAS_PADDING > ATLAS_SIZE {
+                return -1;             // larger than the whole atlas: skip
+            }
+            if self.shelf_x + w + ATLAS_PADDING > ATLAS_SIZE {
+                self.shelf_y += self.shelf_h + ATLAS_PADDING;
+                self.shelf_x = 0;
+                self.shelf_h = 0;
+            }
+            if self.shelf_y + h + ATLAS_PADDING > ATLAS_SIZE {
+                // Atlas full: start over. Glyphs of this frame are drawn again next frame.
+                self.clear_cache();
+                return self.glyph(face, cp, size_px);
+            }
+            x = self.shelf_x;
+            y = self.shelf_y;
+            self.atlas.write(x, y, w, h, lumigfx::lg_glyph_pixels(), w);
+            self.shelf_x += w + ATLAS_PADDING;
+            if h > self.shelf_h {
+                self.shelf_h = h;
+            }
+        }
+        self.glyphs.push(Glyph {
+            codepoint: cp, size_key, face, x, y, w, h,
+            left: lumigfx::lg_glyph_left(),
+            top: lumigfx::lg_glyph_top(),
+            advance: lumigfx::lg_glyph_advance(),
+        });
+        let found : i32 = (self.glyphs.len() - 1) as i32;
+        self.index_set(slot, found);
+        found
+    }
+
+    fn clear_cache(mut self) -> unit {
+        self.glyphs = [];
+        memset(self.index, 255, INDEX_SLOTS * 4);
+        self.shelf_x = 0;
+        self.shelf_y = 0;
+        self.shelf_h = 0;
+    }
+
+    fn index_get(self, slot : usize) -> i32 {
+        let mut value : i32 = -1;
+        unsafe {
+            let p : *i32 = self.index as *i32;
+            value = p[slot];
+        }
+        value
+    }
+
+    fn index_set(self, slot : usize, value : i32) -> unit {
+        unsafe {
+            let p : *i32 = self.index as *i32;
+            p[slot] = value;
+        }
+    }
+}

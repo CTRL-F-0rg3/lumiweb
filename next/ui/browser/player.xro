@@ -1,0 +1,79 @@
+// browser::player — a video played by lumimedia (libmpv), as an xore type.
+//
+// The player decodes on its own threads and wakes the UI loop when a frame is ready;
+// `update` then copies that frame into `frame` (a GPU texture) for drawing.
+
+use import media;
+use import gfx::texture;
+use import gfx::texture::Texture;
+
+public const LOADING : i32 = 0;
+public const READY : i32 = 1;      // playing or paused
+public const ENDED : i32 = 2;
+public const FAILED : i32 = 3;
+
+public struct Player {
+    public handle : u32,
+    public frame : Texture,
+    public has_frame : bool,
+}
+
+// Once at startup: `wake` is lumigfx's wake callback address.
+public fn init(wake : usize) -> unit { media::lm_init(wake); }
+
+// Starts playing `url` (a video file or a page yt-dlp understands).
+public fn open(url : str) -> Player ! str {
+    let handle : u32 = media::lm_player_open(url, url.len());
+    if handle == 0 {
+        fail f"{media::lm_last_error()}";
+    }
+    Player { handle, frame: Texture { handle: 0, width: 0, height: 0 }, has_frame: false }
+}
+
+impl Player {
+    // Takes the newest frame if there is one; true when `frame` changed.
+    public fn update(mut self) -> bool {
+        if media::lm_player_update(self.handle) == 0 {
+            return false;
+        }
+        let address : usize = media::lm_player_pixels(self.handle);
+        let width : u32 = media::lm_player_width(self.handle);
+        let height : u32 = media::lm_player_height(self.handle);
+        if address == 0 or width == 0 or height == 0 {
+            return false;
+        }
+        if not self.has_frame or self.frame.width != width or self.frame.height != height {
+            if self.has_frame {
+                self.frame.destroy();
+            }
+            self.frame = texture::create(width, height, texture::FORMAT_RGBA8) catch {
+                self.has_frame = false;
+                return false;
+            };
+            self.has_frame = true;
+        }
+        self.frame.write(0, 0, width, height, address, media::lm_player_stride(self.handle));
+        true
+    }
+
+    public fn close(mut self) -> unit {
+        media::lm_player_close(self.handle);
+        if self.has_frame {
+            self.frame.destroy();
+            self.has_frame = false;
+        }
+        self.handle = 0;
+    }
+
+    public fn state(self) -> i32 = media::lm_player_state(self.handle);
+    public fn error(self) -> str = f"{media::lm_player_error(self.handle)}";
+    public fn paused(self) -> bool = media::lm_player_paused(self.handle) != 0;
+    public fn set_paused(self, paused : bool) -> unit { media::lm_player_set_paused(self.handle, if paused { 1 } else { 0 }); }
+    public fn toggle(self) -> unit { self.set_paused(not self.paused()); }
+    public fn seek(self, seconds : f64) -> unit { media::lm_player_seek(self.handle, seconds); }
+    public fn position(self) -> f64 = media::lm_player_position(self.handle);
+    public fn duration(self) -> f64 = media::lm_player_duration(self.handle);
+    public fn buffered(self) -> f64 = media::lm_player_buffered(self.handle);
+    public fn volume(self) -> f64 = media::lm_player_volume(self.handle);
+    public fn set_volume(self, volume : f64) -> unit { media::lm_player_set_volume(self.handle, volume); }
+}

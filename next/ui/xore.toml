@@ -1,0 +1,9 @@
+[package]
+name = "lumiweb"
+version = "0.1.0"
+main = "main.xore"
+
+[build]
+emit = ["exe"]
+opt-level = 2
+out-dir = "build"

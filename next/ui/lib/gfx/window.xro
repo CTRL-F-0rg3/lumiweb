@@ -1,0 +1,205 @@
+// gfx::window — windows and input events.
+//
+// The event loop is driven from xore:
+//
+//   let win : Window = window::open("LumiWeb", 1200, 800, window::UNDECORATED)?;
+//   while running {
+//       window::pump(16);
+//       while true {
+//           let event : Event = window::next_event() ?? break;
+//           ...
+//       }
+//       draw...
+//   }
+//
+// Positions in events are converted to logical pixels, like everything in gfx.
+
+use import lumigfx;
+
+// --- window flags (combine with |) -------------------------------------------------
+public const UNDECORATED : u32 = 1;
+public const TRANSPARENT : u32 = 2;
+public const MAXIMIZED : u32 = 4;
+public const NO_FOCUS : u32 = 8;       // ask not to take keyboard focus (compositors may ignore it)
+
+// --- event kinds (same numbers as native/lumigfx/src/event.rs) ---------------------
+public const CLOSE_REQUESTED : i32 = 1;
+public const RESIZED : i32 = 2;
+public const REDRAW : i32 = 3;
+public const MOUSE_MOVE : i32 = 4;
+public const MOUSE_DOWN : i32 = 5;
+public const MOUSE_UP : i32 = 6;
+public const WHEEL : i32 = 7;
+public const KEY_DOWN : i32 = 8;
+public const KEY_UP : i32 = 9;
+public const TEXT : i32 = 10;
+public const MOUSE_LEAVE : i32 = 11;
+public const FOCUS : i32 = 12;
+public const SCALE_CHANGED : i32 = 13;
+public const WAKE : i32 = 14;
+
+// --- mouse buttons -----------------------------------------------------------------
+public const BUTTON_LEFT : i32 = 1;
+public const BUTTON_RIGHT : i32 = 2;
+public const BUTTON_MIDDLE : i32 = 3;
+public const BUTTON_BACK : i32 = 4;
+public const BUTTON_FORWARD : i32 = 5;
+
+// --- modifier bits -----------------------------------------------------------------
+public const MOD_SHIFT : u32 = 1;
+public const MOD_CTRL : u32 = 2;
+public const MOD_ALT : u32 = 4;
+public const MOD_SUPER : u32 = 8;
+
+// --- named keys (Event.key; character keys have key 0 and a codepoint) -------------
+public const KEY_ENTER : i32 = 1;
+public const KEY_ESCAPE : i32 = 2;
+public const KEY_BACKSPACE : i32 = 3;
+public const KEY_TAB : i32 = 4;
+public const KEY_SPACE : i32 = 5;
+public const KEY_ARROW_LEFT : i32 = 6;
+public const KEY_ARROW_RIGHT : i32 = 7;
+public const KEY_ARROW_UP : i32 = 8;
+public const KEY_ARROW_DOWN : i32 = 9;
+public const KEY_DELETE : i32 = 10;
+public const KEY_HOME : i32 = 11;
+public const KEY_END : i32 = 12;
+public const KEY_PAGE_UP : i32 = 13;
+public const KEY_PAGE_DOWN : i32 = 14;
+public const KEY_F1 : i32 = 101;        // F2 = 102 … F12 = 112
+
+// --- cursors -----------------------------------------------------------------------
+public const CURSOR_DEFAULT : i32 = 0;
+public const CURSOR_POINTER : i32 = 1;
+public const CURSOR_TEXT : i32 = 2;
+public const CURSOR_GRAB : i32 = 3;
+public const CURSOR_GRABBING : i32 = 4;
+public const CURSOR_PROGRESS : i32 = 6;
+public const CURSOR_EW_RESIZE : i32 = 8;
+public const CURSOR_NS_RESIZE : i32 = 9;
+public const CURSOR_NESW_RESIZE : i32 = 10;
+public const CURSOR_NWSE_RESIZE : i32 = 11;
+
+// --- resize edges for Window.drag_resize -------------------------------------------
+public const EDGE_N : i32 = 0;
+public const EDGE_NE : i32 = 1;
+public const EDGE_E : i32 = 2;
+public const EDGE_SE : i32 = 3;
+public const EDGE_S : i32 = 4;
+public const EDGE_SW : i32 = 5;
+public const EDGE_W : i32 = 6;
+public const EDGE_NW : i32 = 7;
+
+public struct Event {
+    public kind : i32,
+    public window : u32,
+    // Pointer position / wheel delta, logical pixels.
+    public x : f32,
+    public y : f32,
+    public dx : f32,
+    public dy : f32,
+    public button : i32,
+    public key : i32,
+    // Lower-case character of a character key (for shortcuts such as Ctrl+T).
+    public codepoint : u32,
+    public mods : u32,
+    public repeat : bool,
+    // RESIZED: new size in logical pixels. FOCUS: `focused`.
+    public width : f32,
+    public height : f32,
+    public focused : bool,
+    // TEXT: typed text.
+    public text : str,
+}
+
+impl Event {
+    public fn ctrl(self) -> bool = self.mods & MOD_CTRL != 0;
+    public fn shift(self) -> bool = self.mods & MOD_SHIFT != 0;
+    public fn alt(self) -> bool = self.mods & MOD_ALT != 0;
+
+    // Ctrl + the given character, e.g. `event.is_shortcut('t')`.
+    public fn is_shortcut(self, c : char) -> bool =
+        self.kind == KEY_DOWN and self.ctrl() and self.codepoint == c as u32;
+}
+
+public struct Window {
+    public handle : u32,
+}
+
+// Starts lumigfx; call once before anything else.
+public fn init() -> unit ! str {
+    if lumigfx::lg_init() == 0 {
+        fail "lumigfx could not start (no display?)";
+    }
+}
+
+// `width` and `height` are physical pixels for now (the scale is unknown before the
+// window exists).
+public fn open(title : str, width : u32, height : u32, flags : u32) -> Window ! str {
+    let handle : u32 = lumigfx::lg_window_open(title, title.len(), width, height, flags);
+    if handle == 0 {
+        fail f"{lumigfx::lg_last_error()}";
+    }
+    Window { handle }
+}
+
+// Runs the platform event loop once, waiting up to `timeout_ms` (-1 = until an event).
+public fn pump(timeout_ms : i32) -> unit {
+    lumigfx::lg_pump(timeout_ms);
+}
+
+// Wakes `pump` from another thread.
+public fn wake() -> unit {
+    lumigfx::lg_wake();
+}
+
+// Seconds since start.
+public fn time() -> f64 = lumigfx::lg_time();
+
+// The next queued event, or none.
+public fn next_event() -> Event? {
+    let kind : i32 = lumigfx::lg_event_next();
+    if kind == 0 {
+        return none;
+    }
+    let handle : u32 = lumigfx::lg_event_window();
+    let scale : f32 = if handle == 0 { 1.0 } else { lumigfx::lg_window_scale(handle) };
+    // Copy the text now: the pointer is only valid until the next string call.
+    let text : str = if kind == TEXT { f"{lumigfx::lg_event_text()}" } else { "" };
+    some(Event {
+        kind,
+        window: handle,
+        x: lumigfx::lg_event_x() / scale,
+        y: lumigfx::lg_event_y() / scale,
+        dx: lumigfx::lg_event_dx() / scale,
+        dy: lumigfx::lg_event_dy() / scale,
+        button: lumigfx::lg_event_button(),
+        key: lumigfx::lg_event_key(),
+        codepoint: lumigfx::lg_event_codepoint(),
+        mods: lumigfx::lg_event_mods(),
+        repeat: lumigfx::lg_event_repeat() != 0,
+        width: lumigfx::lg_event_width() as f32 / scale,
+        height: lumigfx::lg_event_height() as f32 / scale,
+        focused: kind == FOCUS and lumigfx::lg_event_width() != 0,
+        text,
+    })
+}
+
+impl Window {
+    public fn scale(self) -> f32 = lumigfx::lg_window_scale(self.handle);
+    // Size in logical pixels.
+    public fn width(self) -> f32 = lumigfx::lg_window_width(self.handle) as f32 / self.scale();
+    public fn height(self) -> f32 = lumigfx::lg_window_height(self.handle) as f32 / self.scale();
+    public fn is_maximized(self) -> bool = lumigfx::lg_window_is_maximized(self.handle) != 0;
+
+    public fn request_redraw(self) -> unit { lumigfx::lg_window_request_redraw(self.handle); }
+    public fn drag(self) -> unit { lumigfx::lg_window_drag(self.handle); }
+    public fn drag_resize(self, edge : i32) -> unit { lumigfx::lg_window_drag_resize(self.handle, edge); }
+    public fn minimize(self) -> unit { lumigfx::lg_window_minimize(self.handle); }
+    public fn toggle_maximize(self) -> unit { lumigfx::lg_window_toggle_maximize(self.handle); }
+    public fn set_cursor(self, cursor : i32) -> unit { lumigfx::lg_window_set_cursor(self.handle, cursor); }
+    public fn set_title(self, title : str) -> unit { lumigfx::lg_window_set_title(self.handle, title, title.len()); }
+    public fn close(self) -> unit { lumigfx::lg_window_close(self.handle); }
+    // Saves the next frame as a PNG file.
+    public fn capture(self, path : str) -> unit { lumigfx::lg_window_capture(self.handle, path, path.len()); }
+}

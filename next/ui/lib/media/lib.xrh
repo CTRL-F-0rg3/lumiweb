@@ -1,0 +1,26 @@
+// media — raw bindings to next/native/lumimedia (Rust: libmpv rendering into memory).
+//
+// Application code uses browser/player.xro, not these functions directly.
+// Same rules as lumigfx: strings go in as (text, len), returned `str` must be copied
+// at once with f"{...}", handles are u32 with 0 = none.
+
+public extern fn lm_init(wake : usize) -> unit;          // wake = lg_wake_callback()
+public extern fn lm_last_error() -> str;
+
+public extern fn lm_player_open(url : str, url_len : usize) -> u32;
+public extern fn lm_player_close(player : u32) -> unit;
+public extern fn lm_player_update(player : u32) -> u32;  // 1 = new frame
+public extern fn lm_player_pixels(player : u32) -> usize;
+public extern fn lm_player_width(player : u32) -> u32;
+public extern fn lm_player_height(player : u32) -> u32;
+public extern fn lm_player_stride(player : u32) -> u32;
+public extern fn lm_player_state(player : u32) -> i32;   // 0 loading, 1 ready, 2 ended, 3 failed
+public extern fn lm_player_error(player : u32) -> str;
+public extern fn lm_player_set_paused(player : u32, paused : u32) -> unit;
+public extern fn lm_player_paused(player : u32) -> u32;
+public extern fn lm_player_seek(player : u32, seconds : f64) -> unit;
+public extern fn lm_player_position(player : u32) -> f64;
+public extern fn lm_player_duration(player : u32) -> f64;
+public extern fn lm_player_buffered(player : u32) -> f64;
+public extern fn lm_player_set_volume(player : u32, volume : f64) -> unit;
+public extern fn lm_player_volume(player : u32) -> f64;

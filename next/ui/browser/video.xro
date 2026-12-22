@@ -1,0 +1,566 @@
+// browser::video — films that LumiWeb plays itself, over the page's own player.
+//
+// Some sites stream video in ways the engine cannot play (YouTube needs Media Source
+// Extensions, which Servo lacks). For those pages LumiWeb plays the film with
+// lumimedia (libmpv + yt-dlp) and draws it exactly where the page's player is:
+//
+//   1. `on_url`: the tab's URL names a film → a Player starts (one per tab).
+//   2. `tick`: a few times a second, a script asks the page where its player is
+//      (PROBE); the answer (SCRIPT_RESULT → `on_probe`) moves the picture.
+//      The same script hides YouTube's own video area and controls, which can't work.
+//   3. `draw`: the film and our controls (in YouTube's style) inside that rectangle.
+//   4. Mouse and keys over the film are ours; everything else stays the page's.
+//
+// To support another site: teach `video_id` its URLs and PROBE its player element.
+
+use import gfx::canvas::Canvas;
+use import gfx::color;
+use import gfx::color::Color;
+use import gfx::geom;
+use import gfx::geom::Rect;
+use import gfx::texture::Texture;
+use import gfx::window;
+use import gfx::window::Event;
+use crate::browser::address;
+use crate::browser::layout::Layout;
+use crate::browser::player;
+use crate::browser::player::Player;
+use crate::browser::state::Browser;
+use crate::browser::tab::Tab;
+use crate::browser::theme;
+use crate::browser::web;
+use crate::browser::web::WebEvent;
+
+// What the mouse is dragging (Browser.video_drag).
+public const DRAG_NONE : i32 = 0;
+public const DRAG_SEEK : i32 = 1;
+public const DRAG_VOLUME : i32 = 2;
+
+const PROBE_INTERVAL : f64 = 0.08;     // seconds between player lookups
+const PROBE_TIMEOUT : f64 = 1.0;       // a lookup without answer is given up
+const CONTROLS_SHOW : f64 = 2.5;       // seconds the controls stay after the mouse moves
+const SEEK_STEP : f64 = 5.0;           // arrows
+const JUMP_STEP : f64 = 10.0;          // j / l
+const PI : f32 = 3.14159265;
+
+fn accent() -> Color = color::hex(0xff0033);     // YouTube's progress red
+
+// Answers "x y w h editing": the page's player in viewport CSS px, and 1 when the
+// keyboard focus is in a text field (then keys belong to the page).
+const PROBE : str = "(() => {
+  if (!document.getElementById('lumiweb-video-css')) {
+    const s = document.createElement('style');
+    s.id = 'lumiweb-video-css';
+    s.textContent = '#movie_player .html5-video-container, #movie_player .ytp-error,'
+      + ' #movie_player .ytp-chrome-bottom, #movie_player .ytp-chrome-top,'
+      + ' #movie_player .ytp-gradient-bottom, #movie_player .ytp-gradient-top,'
+      + ' #movie_player .ytp-spinner, #movie_player .ytp-cued-thumbnail-overlay,'
+      + ' #movie_player .ytp-large-play-button, #movie_player .ytp-pause-overlay,'
+      + ' #movie_player .ytp-ce-element { display: none !important; }'
+      + ' #movie_player { background: #000 !important; }';
+    (document.head || document.documentElement).appendChild(s);
+  }
+  const a = document.activeElement;
+  const editing = a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) ? 1 : 0;
+  const p = document.querySelector('#movie_player') || document.querySelector('#player');
+  if (!p) return '0 0 0 0 ' + editing;
+  const r = p.getBoundingClientRect();
+  return [r.left, r.top, r.width, r.height, editing].join(' ');
+})()";
+
+// --- which pages ----------------------------------------------------------------------
+
+// The film a URL shows ("" if none we play ourselves).
+public fn video_id(url : str) -> str {
+    let rest : str = without_scheme(url);
+    if address::starts_with(rest, "youtu.be/") {
+        return until_any(rest[9..rest.len()], "?&#/");
+    }
+    let host_end : usize = index_of(rest, '/' as u8) ?? return "";
+    let host : str = rest[0..host_end];
+    if host != "www.youtube.com" and host != "youtube.com" and host != "m.youtube.com" {
+        return "";
+    }
+    let path : str = rest[host_end..rest.len()];
+    if address::starts_with(path, "/shorts/") {
+        return until_any(path[8..path.len()], "?&#/");
+    }
+    if address::starts_with(path, "/watch") {
+        return query_value(path, "v");
+    }
+    ""
+}
+
+// The tab's URL changed: start, keep or stop its film.
+public fn on_url(mut b : Browser, i : usize) -> unit {
+    let url : str = b.tabs[i].url;
+    let id : str = video_id(url);
+    if id.len() == 0 {
+        b.tabs[i].close_video();
+    } elif id != b.tabs[i].video_id {
+        b.tabs[i].start_video(url, id);
+        b.video_controls_until = window::time() + CONTROLS_SHOW;
+    }
+}
+
+// --- every loop iteration ---------------------------------------------------------------
+
+public fn tick(mut b : Browser) -> unit {
+    let now : f64 = window::time();
+    for i in 0..b.tabs.len() {
+        if b.tabs[i].has_video and b.tabs[i].video.update() and i == b.active {
+            b.dirty = true;
+        }
+    }
+    if b.tabs.len() == 0 or not b.tabs[b.active].has_video {
+        return;
+    }
+    let t : Tab = b.tabs[b.active];
+    if t.video_probe != 0 and now - t.video_probe_at > PROBE_TIMEOUT {
+        b.tabs[b.active].video_probe = 0;
+    }
+    if b.tabs[b.active].video_probe == 0 and now - t.video_probe_at > PROBE_INTERVAL {
+        b.tabs[b.active].video_probe = web::eval(t.view, PROBE);
+        b.tabs[b.active].video_probe_at = now;
+    }
+    // The controls fade out on their own: one more frame when their time is up.
+    if b.video_controls_until > 0.0 and now > b.video_controls_until {
+        b.video_controls_until = 0.0;
+        b.dirty = true;
+    }
+    // The clock on the controls moves while playing.
+    if controls_visible(b, now) and not t.video.paused() {
+        b.dirty = true;
+    }
+}
+
+// An answer to PROBE arrived.
+public fn on_probe(mut b : Browser, i : usize, e : WebEvent) -> bool {
+    if b.tabs[i].video_probe == 0 or e.value as u32 != b.tabs[i].video_probe {
+        return false;
+    }
+    b.tabs[i].video_probe = 0;
+    let n : [f32] = numbers(e.text);
+    if n.len() < 5 {
+        return true;
+    }
+    let r : Rect = geom::rect(n[0], n[1], n[2], n[3]);
+    let old : Rect = b.tabs[i].video_rect;
+    if r.x != old.x or r.y != old.y or r.w != old.w or r.h != old.h {
+        b.tabs[i].video_rect = r;
+        b.dirty = true;
+    }
+    b.tabs[i].page_editing = n[4] > 0.5;
+    true
+}
+
+// --- geometry ------------------------------------------------------------------------
+
+// The film's area in the window (logical px); zero size when there is none.
+// Page CSS px equal logical px (the engine renders at the window's scale).
+public fn screen_rect(b : Browser, lay : Layout) -> Rect {
+    if b.tabs.len() == 0 {
+        return geom::rect(0.0, 0.0, 0.0, 0.0);
+    }
+    let t : Tab = b.tabs[b.active];
+    if not t.has_video or t.video_rect.w < 2.0 or t.video_rect.h < 2.0 {
+        return geom::rect(0.0, 0.0, 0.0, 0.0);
+    }
+    t.video_rect.offset(lay.content.x, lay.content.y)
+}
+
+fn over_video(b : Browser, x : f32, y : f32) -> bool {
+    let lay : Layout = b.layout();
+    let r : Rect = screen_rect(b, lay);
+    r.w > 0.0 and r.contains(x, y) and lay.content.contains(x, y)
+}
+
+struct Controls {
+    panel : Rect,        // darkened strip behind the controls
+    seek : Rect,         // grab area of the timeline (the line itself is thinner)
+    play : Rect,
+    mute : Rect,
+    volume : Rect,
+    time_x : f32,
+    row_y : f32,         // vertical centre of the button row
+}
+
+fn controls(r : Rect) -> Controls {
+    let row_y : f32 = r.bottom() - 22.0;
+    let play : Rect = geom::rect(r.x + 10.0, row_y - 16.0, 32.0, 32.0);
+    let mute : Rect = geom::rect(play.right() + 2.0, row_y - 16.0, 32.0, 32.0);
+    let volume : Rect = geom::rect(mute.right() + 2.0, row_y - 8.0, 64.0, 16.0);
+    Controls {
+        panel: geom::rect(r.x, r.bottom() - 64.0, r.w, 64.0),
+        seek: geom::rect(r.x + 12.0, r.bottom() - 52.0, r.w - 24.0, 12.0),
+        play,
+        mute,
+        volume,
+        time_x: volume.right() + 14.0,
+        row_y,
+    }
+}
+
+fn controls_visible(b : Browser, now : f64) -> bool {
+    let t : Tab = b.tabs[b.active];
+    if not t.has_video {
+        return false;
+    }
+    now < b.video_controls_until or t.video.paused() or t.video.state() != player::READY
+        or b.video_drag != DRAG_NONE
+}
+
+// --- drawing ---------------------------------------------------------------------------
+
+public fn draw(mut b : Browser, lay : Layout) -> unit {
+    let r : Rect = screen_rect(b, lay);
+    if r.w <= 0.0 {
+        return;
+    }
+    let t : Tab = b.tabs[b.active];
+    let now : f64 = window::time();
+    b.canvas.push_clip(lay.content);
+    b.canvas.fill(r, 0.0, color::black());
+
+    if t.video.has_frame {
+        // Fit the film into the area, keeping its shape (black bars like YouTube).
+        let frame : Texture = t.video.frame;
+        let fw : f32 = frame.width as f32;
+        let fh : f32 = frame.height as f32;
+        let k : f32 = geom::min_f(r.w / fw, r.h / fh);
+        b.canvas.image(frame, r.centered(fw * k, fh * k), 0.0, 1.0);
+    }
+
+    let state : i32 = t.video.state();
+    if state == player::FAILED {
+        centered_text(b, r, "Nie udało się odtworzyć filmu", -10.0, theme::text());
+        centered_text(b, r, "Filmy z YouTube odtwarza mpv z yt-dlp (pacman -S yt-dlp)", 14.0, theme::text_dim());
+    } elif not t.video.has_frame {
+        let cx : f32 = r.center_x();
+        let cy : f32 = r.center_y();
+        let a : f32 = (now as f32 * 4.0) % (2.0 * PI);
+        b.canvas.arc(cx, cy, 18.0, a, a + PI * 1.4, 3.0, color::white());
+    }
+
+    if controls_visible(b, now) and state != player::FAILED {
+        draw_controls(b, r, t.video);
+    }
+    b.canvas.pop_clip();
+}
+
+fn draw_controls(mut b : Browser, r : Rect, p : Player) -> unit {
+    let c : Controls = controls(r);
+    b.canvas.fill(c.panel, 0.0, color::faded(color::black(), 0.35));
+    b.canvas.fill(geom::rect(c.panel.x, c.panel.y + 24.0, c.panel.w, 40.0), 0.0, color::faded(color::black(), 0.3));
+
+    // Timeline: track, loaded part, played part, knob.
+    let duration : f64 = p.duration();
+    let played : f32 = if duration > 0.0 { (p.position() / duration) as f32 } else { 0.0 };
+    let loaded : f32 = p.buffered() as f32;
+    let hot : bool = c.seek.contains(b.mouse_x, b.mouse_y) or b.video_drag == DRAG_SEEK;
+    let thick : f32 = if hot { 5.0 } else { 3.0 };
+    let line : Rect = geom::rect(c.seek.x, c.seek.center_y() - thick / 2.0, c.seek.w, thick);
+    b.canvas.fill(line, thick / 2.0, color::faded(color::white(), 0.25));
+    b.canvas.fill(geom::rect(line.x, line.y, line.w * geom::clamp_f(loaded, 0.0, 1.0), thick), thick / 2.0, color::faded(color::white(), 0.4));
+    b.canvas.fill(geom::rect(line.x, line.y, line.w * geom::clamp_f(played, 0.0, 1.0), thick), thick / 2.0, accent());
+    if hot {
+        b.canvas.circle(line.x + line.w * played, line.y + thick / 2.0, 6.5, accent());
+    }
+
+    let white : Color = color::white();
+    if p.paused() or p.state() == player::ENDED {
+        icon_play(b.canvas, c.play, white);
+    } else {
+        icon_pause(b.canvas, c.play, white);
+    }
+    let volume : f64 = p.volume();
+    icon_speaker(b.canvas, c.mute, volume, white);
+    let knob_x : f32 = c.volume.x + c.volume.w * (volume / 100.0) as f32;
+    b.canvas.fill(geom::rect(c.volume.x, c.volume.center_y() - 1.5, c.volume.w, 3.0), 1.5, color::faded(white, 0.3));
+    b.canvas.fill(geom::rect(c.volume.x, c.volume.center_y() - 1.5, knob_x - c.volume.x, 3.0), 1.5, white);
+    b.canvas.circle(knob_x, c.volume.center_y(), 5.0, white);
+
+    let label : str = f"{clock(p.position())} / {clock(duration)}";
+    let size : f32 = 13.0;
+    b.canvas.text(theme::FONT_UI, label, c.time_x, b.canvas.baseline(theme::FONT_UI, c.row_y, size), size, white);
+}
+
+fn centered_text(mut b : Browser, r : Rect, value : str, dy : f32, c : Color) -> unit {
+    let size : f32 = theme::FONT_SIZE;
+    let w : f32 = b.canvas.measure(theme::FONT_UI, value, size);
+    b.canvas.text(theme::FONT_UI, value, r.center_x() - w / 2.0, b.canvas.baseline(theme::FONT_UI, r.center_y() + dy, size), size, c);
+}
+
+// A filled triangle pointing right, from horizontal strokes.
+fn icon_play(mut c : Canvas, r : Rect, col : Color) -> unit {
+    let x : f32 = r.center_x() - 5.0;
+    let cy : f32 = r.center_y();
+    for i in 0..15 {
+        let dy : f32 = i as f32 - 7.0;
+        let len : f32 = (7.5 - geom::max_f(dy, -dy)) * 1.6;
+        c.line(x, cy + dy, x + len, cy + dy, 1.3, col);
+    }
+}
+
+fn icon_pause(mut c : Canvas, r : Rect, col : Color) -> unit {
+    c.fill(geom::rect(r.center_x() - 6.0, r.center_y() - 7.0, 4.0, 14.0), 1.0, col);
+    c.fill(geom::rect(r.center_x() + 2.0, r.center_y() - 7.0, 4.0, 14.0), 1.0, col);
+}
+
+fn icon_speaker(mut c : Canvas, r : Rect, volume : f64, col : Color) -> unit {
+    let x : f32 = r.center_x() - 7.0;
+    let cy : f32 = r.center_y();
+    c.fill(geom::rect(x, cy - 3.0, 4.0, 6.0), 1.0, col);
+    for i in 0..9 {
+        let dy : f32 = i as f32 - 4.0;
+        c.line(x + 4.0, cy + dy * 0.75, x + 8.0, cy + dy * 1.6, 1.4, col);
+    }
+    if volume <= 0.5 {
+        c.line(x + 11.0, cy - 4.0, x + 17.0, cy + 4.0, 1.6, col);
+        c.line(x + 17.0, cy - 4.0, x + 11.0, cy + 4.0, 1.6, col);
+    } else {
+        c.arc(x + 8.0, cy, 5.0, -PI * 0.3, PI * 0.3, 1.5, col);
+        if volume > 50.0 {
+            c.arc(x + 8.0, cy, 9.0, -PI * 0.3, PI * 0.3, 1.5, col);
+        }
+    }
+}
+
+// --- input -------------------------------------------------------------------------------
+
+// The mouse moved; true when the film takes it (the page must not get it).
+public fn mouse_move(mut b : Browser, x : f32, y : f32) -> bool {
+    if b.video_drag != DRAG_NONE {
+        drag_to(b, x);
+        return true;
+    }
+    if not over_video(b, x, y) {
+        return false;
+    }
+    b.video_controls_until = window::time() + CONTROLS_SHOW;
+    b.window.set_cursor(window::CURSOR_DEFAULT);
+    b.dirty = true;
+    true
+}
+
+// A button went down; true when it was on the film.
+public fn mouse_down(mut b : Browser, e : Event) -> bool {
+    if not over_video(b, e.x, e.y) {
+        return false;
+    }
+    if e.button != window::BUTTON_LEFT {
+        return true;
+    }
+    let lay : Layout = b.layout();
+    let c : Controls = controls(screen_rect(b, lay));
+    let p : Player = b.tabs[b.active].video;
+    let shown : bool = controls_visible(b, window::time());
+    if shown and c.seek.contains(e.x, e.y) {
+        b.video_drag = DRAG_SEEK;
+        drag_to(b, e.x);
+    } elif shown and c.volume.inset(-4.0).contains(e.x, e.y) {
+        b.video_drag = DRAG_VOLUME;
+        drag_to(b, e.x);
+    } elif shown and c.mute.contains(e.x, e.y) {
+        toggle_mute(b);
+    } elif shown and c.panel.contains(e.x, e.y) and not c.play.contains(e.x, e.y) {
+        // The strip around the buttons: nothing, like YouTube.
+    } else {
+        p.toggle();
+    }
+    b.video_controls_until = window::time() + CONTROLS_SHOW;
+    b.dirty = true;
+    true
+}
+
+// A button went up; true when the film had the mouse (no release for the page).
+public fn mouse_up(mut b : Browser, x : f32, y : f32) -> bool {
+    if b.video_drag != DRAG_NONE {
+        b.video_drag = DRAG_NONE;
+        b.dirty = true;
+        return true;
+    }
+    not b.pressed_on_page and over_video(b, x, y)
+}
+
+fn drag_to(mut b : Browser, x : f32) -> unit {
+    let lay : Layout = b.layout();
+    let c : Controls = controls(screen_rect(b, lay));
+    let p : Player = b.tabs[b.active].video;
+    if b.video_drag == DRAG_SEEK {
+        let f : f32 = geom::clamp_f((x - c.seek.x) / c.seek.w, 0.0, 1.0);
+        p.seek(p.duration() * f as f64);
+    } elif b.video_drag == DRAG_VOLUME {
+        let f : f32 = geom::clamp_f((x - c.volume.x) / c.volume.w, 0.0, 1.0);
+        p.set_volume(f as f64 * 100.0);
+    }
+    b.video_controls_until = window::time() + CONTROLS_SHOW;
+    b.dirty = true;
+}
+
+fn toggle_mute(mut b : Browser) -> unit {
+    let p : Player = b.tabs[b.active].video;
+    let volume : f64 = p.volume();
+    if volume > 0.5 {
+        b.video_unmute_volume = volume;
+        p.set_volume(0.0);
+    } else {
+        p.set_volume(b.video_unmute_volume);
+    }
+}
+
+// Do keys go to the film? Only on its page, and not while typing into the page.
+fn takes_keys(b : Browser) -> bool {
+    if b.tabs.len() == 0 or b.address.focused {
+        return false;
+    }
+    let t : Tab = b.tabs[b.active];
+    t.has_video and not t.page_editing
+}
+
+// YouTube's keys: space/k play-pause, j/l ±10 s, arrows ±5 s, m mute.
+// True when the key was the film's (also for the release, so the page gets neither).
+public fn key(mut b : Browser, e : Event) -> bool {
+    if not takes_keys(b) or e.ctrl() or e.alt() {
+        return false;
+    }
+    let c : u32 = e.codepoint;
+    let is_ours : bool = e.key == window::KEY_SPACE or e.key == window::KEY_ARROW_LEFT
+        or e.key == window::KEY_ARROW_RIGHT
+        or (e.key == 0 and (c == 'k' as u32 or c == 'j' as u32 or c == 'l' as u32 or c == 'm' as u32));
+    if not is_ours {
+        return false;
+    }
+    if e.kind != window::KEY_DOWN {
+        return true;
+    }
+    let p : Player = b.tabs[b.active].video;
+    if e.key == window::KEY_SPACE or c == 'k' as u32 {
+        p.toggle();
+    } elif e.key == window::KEY_ARROW_LEFT {
+        p.seek(p.position() - SEEK_STEP);
+    } elif e.key == window::KEY_ARROW_RIGHT {
+        p.seek(p.position() + SEEK_STEP);
+    } elif c == 'j' as u32 {
+        p.seek(p.position() - JUMP_STEP);
+    } elif c == 'l' as u32 {
+        p.seek(p.position() + JUMP_STEP);
+    } elif c == 'm' as u32 {
+        toggle_mute(b);
+    }
+    b.video_controls_until = window::time() + CONTROLS_SHOW;
+    b.dirty = true;
+    true
+}
+
+// Typed text that belongs to a film key (the TEXT event that follows the key).
+public fn text(b : Browser, value : str) -> bool {
+    if not takes_keys(b) {
+        return false;
+    }
+    value == " " or value == "k" or value == "j" or value == "l" or value == "m"
+}
+
+// --- small helpers --------------------------------------------------------------------
+
+// "83.4" seconds -> "1:23"; "4000" -> "1:06:40".
+fn clock(seconds : f64) -> str {
+    let total : i64 = if seconds > 0.0 { seconds as i64 } else { 0 };
+    let h : i64 = total / 3600;
+    let m : i64 = (total / 60) % 60;
+    let s : i64 = total % 60;
+    let ss : str = if s < 10 { f"0{s}" } else { f"{s}" };
+    if h > 0 {
+        let mm : str = if m < 10 { f"0{m}" } else { f"{m}" };
+        return f"{h}:{mm}:{ss}";
+    }
+    f"{m}:{ss}"
+}
+
+// Numbers separated by spaces ("12.5 -3 40") — the PROBE answer.
+fn numbers(text : str) -> [f32] {
+    let mut out : [f32] = [];
+    let mut i : usize = 0;
+    let n : usize = text.len();
+    while i < n {
+        while i < n and text[i] == ' ' as u8 {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let mut sign : f32 = 1.0;
+        if text[i] == '-' as u8 {
+            sign = -1.0;
+            i += 1;
+        }
+        let mut value : f32 = 0.0;
+        while i < n and text[i] >= '0' as u8 and text[i] <= '9' as u8 {
+            value = value * 10.0 + (text[i] - '0' as u8) as f32;
+            i += 1;
+        }
+        if i < n and text[i] == '.' as u8 {
+            i += 1;
+            let mut scale : f32 = 0.1;
+            while i < n and text[i] >= '0' as u8 and text[i] <= '9' as u8 {
+                value += (text[i] - '0' as u8) as f32 * scale;
+                scale *= 0.1;
+                i += 1;
+            }
+        }
+        // Anything else (an exponent: tiny values) ends the number; skip to the space.
+        while i < n and text[i] != ' ' as u8 {
+            i += 1;
+        }
+        out.push(sign * value);
+    }
+    out
+}
+
+fn without_scheme(url : str) -> str {
+    if address::starts_with(url, "https://") {
+        return url[8..url.len()];
+    }
+    if address::starts_with(url, "http://") {
+        return url[7..url.len()];
+    }
+    url
+}
+
+fn index_of(text : str, byte : u8) -> usize? {
+    for i in 0..text.len() {
+        if text[i] == byte {
+            return some(i);
+        }
+    }
+    none
+}
+
+// `text` up to the first of `stops`.
+fn until_any(text : str, stops : str) -> str {
+    for i in 0..text.len() {
+        for k in 0..stops.len() {
+            if text[i] == stops[k] {
+                return text[0..i];
+            }
+        }
+    }
+    text
+}
+
+// Value of `name` in the query of `path` ("/watch?v=abc&t=4" -> "abc" for "v").
+fn query_value(path : str, name : str) -> str {
+    let start : usize = index_of(path, '?' as u8) ?? return "";
+    let mut i : usize = start + 1;
+    let n : usize = path.len();
+    while i < n {
+        let rest : str = path[i..n];
+        let key_end : usize = index_of(rest, '=' as u8) ?? return "";
+        let value : str = until_any(rest[key_end + 1..rest.len()], "&#");
+        if rest[0..key_end] == name {
+            return value;
+        }
+        i += key_end + 1 + value.len() + 1;
+    }
+    ""
+}

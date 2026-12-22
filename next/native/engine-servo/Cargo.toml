@@ -1,0 +1,24 @@
+[package]
+name = "lumi-engine-servo"
+version = "0.1.0"
+edition = "2021"
+description = "LumiWeb engine backend: Servo behind the lw_* C ABI (next/native/engine-api)"
+
+[lib]
+name = "lumi_engine_servo"
+crate-type = ["cdylib"]
+
+[dependencies]
+lumi-engine-common = { path = "../engine-common" }
+# Servo's defaults leave out much of the web platform; these are the parts pages
+# commonly need (see servo's `default_web_features`):
+# - media-gstreamer: <video>/<audio> playback through the system GStreamer,
+# - subtlecrypto: WebCrypto (`crypto.subtle`), used by logins and big web apps,
+# - webgl: 3D canvas (maps, games, viewers),
+# - brotli-compression-stream: CompressionStream("br").
+servo = { version = "0.9", features = ["media-gstreamer", "subtlecrypto", "webgl", "brotli-compression-stream"] }
+# Same versions as servo itself uses (see Cargo.lock), so nothing is built twice.
+dpi = "0.1"
+euclid = "0.22"
+url = "2"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }

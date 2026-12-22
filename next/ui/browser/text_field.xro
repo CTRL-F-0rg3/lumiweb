@@ -1,0 +1,141 @@
+// browser::text_field — a one-line editable text (the address bar).
+//
+// The text is immutable `str`, so every edit builds a new string; for a line of a few
+// hundred bytes that is cheap. Positions are byte offsets that always sit on UTF-8
+// character boundaries.
+
+use import gfx::window;
+use import gfx::window::Event;
+
+// What the caller should do after an event.
+public const NOTHING : i32 = 0;
+public const CHANGED : i32 = 1;
+public const SUBMITTED : i32 = 2;     // Enter
+public const CANCELLED : i32 = 3;     // Escape
+
+public struct TextField {
+    public text : str,
+    public cursor : usize,
+    // Start of the selection; equal to `cursor` when nothing is selected.
+    public anchor : usize,
+    public focused : bool,
+}
+
+public fn new() -> TextField = TextField { text: "", cursor: 0, anchor: 0, focused: false };
+
+impl TextField {
+    public fn set_text(mut self, text : str) -> unit {
+        self.text = text;
+        self.cursor = text.len();
+        self.anchor = self.cursor;
+    }
+
+    public fn has_selection(self) -> bool = self.cursor != self.anchor;
+    public fn selection_start(self) -> usize = if self.cursor < self.anchor { self.cursor } else { self.anchor };
+    public fn selection_end(self) -> usize = if self.cursor > self.anchor { self.cursor } else { self.anchor };
+
+    public fn select_all(mut self) -> unit {
+        self.anchor = 0;
+        self.cursor = self.text.len();
+    }
+
+    public fn focus(mut self) -> unit {
+        self.focused = true;
+        self.select_all();
+    }
+
+    public fn blur(mut self) -> unit {
+        self.focused = false;
+        self.anchor = self.cursor;
+    }
+
+    // Handles KEY_DOWN and TEXT events. Returns NOTHING, CHANGED, SUBMITTED or CANCELLED.
+    public fn handle(mut self, e : Event) -> i32 {
+        if not self.focused {
+            return NOTHING;
+        }
+        if e.kind == window::TEXT {
+            self.insert(e.text);
+            return CHANGED;
+        }
+        if e.kind != window::KEY_DOWN {
+            return NOTHING;
+        }
+        let shift : bool = e.shift();
+        // `match` cannot use constants as patterns yet, hence the if-chain.
+        let key : i32 = e.key;
+        if key == window::KEY_ENTER {
+            return SUBMITTED;
+        } elif key == window::KEY_ESCAPE {
+            return CANCELLED;
+        } elif key == window::KEY_BACKSPACE {
+            if not self.has_selection() {
+                self.anchor = previous_boundary(self.text, self.cursor);
+            }
+            self.insert("");
+            return CHANGED;
+        } elif key == window::KEY_DELETE {
+            if not self.has_selection() {
+                self.anchor = next_boundary(self.text, self.cursor);
+            }
+            self.insert("");
+            return CHANGED;
+        } elif key == window::KEY_ARROW_LEFT {
+            let target : usize = if self.has_selection() and not shift { self.selection_start() }
+                else { previous_boundary(self.text, self.cursor) };
+            self.move_to(target, shift);
+        } elif key == window::KEY_ARROW_RIGHT {
+            let target : usize = if self.has_selection() and not shift { self.selection_end() }
+                else { next_boundary(self.text, self.cursor) };
+            self.move_to(target, shift);
+        } elif key == window::KEY_HOME {
+            self.move_to(0, shift);
+        } elif key == window::KEY_END {
+            self.move_to(self.text.len(), shift);
+        } elif e.ctrl() and e.codepoint == 'a' as u32 {
+            self.select_all();
+        }
+        NOTHING
+    }
+
+    // Replaces the selection (or inserts at the cursor) with `piece`.
+    public fn insert(mut self, piece : str) -> unit {
+        let start : usize = self.selection_start();
+        let end : usize = self.selection_end();
+        self.text = f"{self.text[0..start]}{piece}{self.text[end..self.text.len()]}";
+        self.cursor = start + piece.len();
+        self.anchor = self.cursor;
+    }
+
+    fn move_to(mut self, position : usize, extend : bool) -> unit {
+        self.cursor = position;
+        if not extend {
+            self.anchor = position;
+        }
+    }
+}
+
+// UTF-8 continuation bytes look like 0b10xxxxxx.
+fn is_continuation(text : str, i : usize) -> bool = i < text.len() and (text[i] & 0xc0) == 0x80;
+
+fn previous_boundary(text : str, from : usize) -> usize {
+    if from == 0 {
+        return 0;
+    }
+    let mut i : usize = from - 1;
+    while i > 0 and is_continuation(text, i) {
+        i -= 1;
+    }
+    i
+}
+
+fn next_boundary(text : str, from : usize) -> usize {
+    if from >= text.len() {
+        return text.len();
+    }
+    let mut i : usize = from + 1;
+    while is_continuation(text, i) {
+        i += 1;
+    }
+    i
+}

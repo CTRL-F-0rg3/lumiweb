@@ -1,0 +1,327 @@
+// browser::draw — paints the browser chrome and the page, one frame at a time.
+
+use import gfx::canvas::Canvas;
+use import gfx::color;
+use import gfx::color::Color;
+use import gfx::geom;
+use import gfx::geom::Rect;
+use import gfx::text;
+use import gfx::texture::Texture;
+use import gfx::window;
+use crate::browser::address;
+use crate::browser::layout::Hit;
+use crate::browser::layout::Layout;
+use crate::browser::state::Browser;
+use crate::browser::tab::Tab;
+use crate::browser::theme;
+use crate::browser::video;
+
+const PI : f32 = 3.14159265;
+const ADDRESS_PLACEHOLDER : str = "Szukaj lub wpisz adres…";
+
+public fn frame(mut b : Browser) -> unit {
+    // The window is transparent: everything outside the rounded window shape stays
+    // clear, which gives the frameless window its rounded corners.
+    if not b.canvas.begin(color::transparent()) {
+        return;
+    }
+    let lay : Layout = b.layout();
+    let now : f32 = window::time() as f32;
+    let radius : f32 = window_radius(b);
+    b.canvas.fill(geom::rect(0.0, 0.0, lay.width, lay.height), radius, theme::background());
+
+    sidebar(b, lay, now);
+    toolbar(b, lay);
+    page(b, lay, now);
+    tooltip(b, lay);
+
+    b.canvas.end();
+}
+
+// --- sidebar ---------------------------------------------------------------------------
+
+// A maximised window fills the screen edge to edge, so its corners stay square.
+fn window_radius(b : Browser) -> f32 = if b.window.is_maximized() { 0.0 } else { theme::WINDOW_RADIUS };
+
+fn sidebar(mut b : Browser, lay : Layout, now : f32) -> unit {
+    // Rounded on the left (the window's corners), square where it meets the toolbar.
+    let radius : f32 = window_radius(b);
+    b.canvas.fill(lay.sidebar, radius, theme::sidebar());
+    b.canvas.fill(geom::rect(radius, 0.0, lay.sidebar.w - radius, lay.sidebar.h), 0.0, theme::sidebar());
+
+    window_button(b, lay.close, theme::close_button(), b.hovered == Hit::Close);
+    window_button(b, lay.minimize, theme::minimize_button(), b.hovered == Hit::Minimize);
+    window_button(b, lay.maximize, theme::maximize_button(), b.hovered == Hit::Maximize);
+
+    b.canvas.push_clip(geom::rect(0.0, lay.tab(0).y - 4.0, lay.sidebar.w, lay.settings.y - lay.tab(0).y));
+    for i in 0..b.tabs.len() {
+        tab_tile(b, lay, i, now);
+    }
+    hover_tile(b, lay.new_tab, b.hovered == Hit::NewTab);
+    icon_plus(b.canvas, lay.new_tab, theme::icon());
+    b.canvas.pop_clip();
+
+    hover_tile(b, lay.settings, b.hovered == Hit::Settings);
+    icon_settings(b.canvas, lay.settings, theme::icon());
+}
+
+fn window_button(mut b : Browser, r : Rect, c : Color, hot : bool) -> unit {
+    b.canvas.circle(r.center_x(), r.center_y(), r.w / 2.0, if hot { c } else { color::faded(c, 0.85) });
+}
+
+fn hover_tile(mut b : Browser, r : Rect, hot : bool) -> unit {
+    if hot {
+        b.canvas.fill(r, theme::TAB_RADIUS, theme::surface_hover());
+    }
+}
+
+fn tab_tile(mut b : Browser, lay : Layout, i : usize, now : f32) -> unit {
+    let t : Tab = b.tabs[i];
+    let tile : Rect = lay.tab(i);
+    let is_active : bool = i == b.active;
+    let hovered : bool = b.hovered == Hit::Tab(i) or b.hovered == Hit::TabClose(i);
+
+    if is_active {
+        b.canvas.fill(tile, theme::TAB_RADIUS, theme::surface_active());
+        // Accent marker on the sidebar's left edge.
+        b.canvas.fill(geom::rect(0.0, tile.center_y() - 10.0, 3.0, 20.0), 1.5, theme::accent());
+    } elif t.hover.value > 0.0 {
+        b.canvas.fill(tile, theme::TAB_RADIUS, color::faded(theme::surface_hover(), t.hover.value));
+    }
+
+    let icon : Rect = tile.centered(theme::FAVICON_SIZE, theme::FAVICON_SIZE);
+    if t.has_favicon {
+        b.canvas.image(t.favicon, icon, 4.0, 1.0);
+    } else {
+        letter_icon(b, icon, t);
+    }
+
+    if t.loading {
+        // Spinner around the icon; the turning arc shows progress is happening.
+        let start : f32 = now * 5.0;
+        b.canvas.arc(tile.center_x(), tile.center_y(), tile.w / 2.0 - 3.0, start, start + PI * 1.2, 2.0, theme::accent());
+    }
+
+    if hovered {
+        let badge : Rect = lay.tab_close(i);
+        let hot : bool = b.hovered == Hit::TabClose(i);
+        b.canvas.circle(badge.center_x(), badge.center_y(), badge.w / 2.0, if hot { theme::close_button() } else { theme::tooltip() });
+        icon_cross(b.canvas, badge.centered(6.0, 6.0), theme::text(), 1.4);
+    }
+}
+
+// Placeholder icon: the first letter of the page's host on an accent tile.
+fn letter_icon(mut b : Browser, r : Rect, t : Tab) -> unit {
+    b.canvas.fill(r, 5.0, if t.is_blank() { theme::surface() } else { theme::accent_2() });
+    let label : str = if t.is_blank() { "+" } else { first_letter(address::display(t.url)) };
+    let size : f32 = 12.0;
+    let w : f32 = b.canvas.measure(theme::FONT_UI, label, size);
+    let base : f32 = b.canvas.baseline(theme::FONT_UI, r.center_y(), size);
+    b.canvas.text(theme::FONT_UI, label, r.center_x() - w / 2.0, base, size, theme::text());
+}
+
+fn first_letter(text : str) -> str {
+    let mut start : usize = 0;
+    if address::starts_with(text, "www.") {
+        start = 4;
+    }
+    if start >= text.len() {
+        return "?";
+    }
+    let mut end : usize = start;
+    let cp : u32 = text::next_char(text, end);
+    if cp >= 'a' as u32 and cp <= 'z' as u32 {
+        return f"{(cp - 32) as u8 as char}";
+    }
+    text[start..end]
+}
+
+// --- toolbar ---------------------------------------------------------------------------
+
+fn toolbar(mut b : Browser, lay : Layout) -> unit {
+    let t : Tab = b.tabs[b.active];
+
+    hover_button(b, lay.back, b.hovered == Hit::Back and t.can_go_back);
+    icon_chevron(b.canvas, lay.back, -1.0, if t.can_go_back { theme::icon() } else { theme::icon_disabled() });
+    hover_button(b, lay.forward, b.hovered == Hit::Forward and t.can_go_forward);
+    icon_chevron(b.canvas, lay.forward, 1.0, if t.can_go_forward { theme::icon() } else { theme::icon_disabled() });
+    hover_button(b, lay.reload, b.hovered == Hit::Reload);
+    if t.loading {
+        icon_cross(b.canvas, lay.reload.centered(10.0, 10.0), theme::icon(), 1.8);
+    } else {
+        icon_reload(b.canvas, lay.reload, theme::icon());
+    }
+
+    address_bar(b, lay);
+}
+
+fn hover_button(mut b : Browser, r : Rect, hot : bool) -> unit {
+    if hot {
+        b.canvas.fill(r, theme::BUTTON_RADIUS, theme::surface_hover());
+    }
+}
+
+fn address_bar(mut b : Browser, lay : Layout) -> unit {
+    let r : Rect = lay.address;
+    let focused : bool = b.address.focused;
+    let bg : Color = if focused { theme::surface() } elif b.hovered == Hit::Address { color::mix(theme::toolbar(), theme::surface(), 0.8) } else { theme::toolbar() };
+    if focused {
+        b.canvas.fill_bordered(r, theme::URLBAR_RADIUS, bg, 1.5, theme::accent());
+    } else {
+        b.canvas.fill_bordered(r, theme::URLBAR_RADIUS, bg, 1.0, theme::border());
+    }
+
+    let size : f32 = theme::FONT_SIZE;
+    let x : f32 = r.x + 14.0;
+    let base : f32 = b.canvas.baseline(theme::FONT_UI, r.center_y(), size);
+    let inner : Rect = geom::rect(r.x + 8.0, r.y, r.w - 16.0, r.h);
+    b.canvas.push_clip(inner);
+
+    let value : str = b.address.text;
+    if value.len() == 0 and not focused {
+        b.canvas.text(theme::FONT_UI, ADDRESS_PLACEHOLDER, x, base, size, theme::text_dim());
+    } elif focused {
+        if b.address.has_selection() {
+            let sx : f32 = x + b.canvas.measure(theme::FONT_UI, value[0..b.address.selection_start()], size);
+            let ex : f32 = x + b.canvas.measure(theme::FONT_UI, value[0..b.address.selection_end()], size);
+            b.canvas.fill(geom::rect(sx, r.center_y() - 10.0, ex - sx, 20.0), 3.0, theme::selection());
+        }
+        b.canvas.text(theme::FONT_UI, value, x, base, size, theme::text());
+        let cx : f32 = x + b.canvas.measure(theme::FONT_UI, value[0..b.address.cursor], size);
+        b.canvas.fill(geom::rect(cx, r.center_y() - 9.0, 1.5, 18.0), 0.75, theme::accent());
+    } else {
+        b.canvas.text(theme::FONT_UI, value, x, base, size, theme::text());
+    }
+    b.canvas.pop_clip();    engine_badge(b, r);
+}
+
+// The stub engine draws test patterns instead of pages; say so, so a stub build is
+// never mistaken for broken page rendering.
+fn engine_badge(mut b : Browser, bar : Rect) -> unit {
+    if b.engine_name != "stub" {
+        return;
+    }
+    let label : str = "silnik testowy (stub)";
+    let size : f32 = theme::SMALL_FONT_SIZE;
+    let w : f32 = b.canvas.measure(theme::FONT_UI, label, size) + 16.0;
+    let r : Rect = geom::rect(bar.right() - w - 6.0, bar.center_y() - 10.0, w, 20.0);
+    b.canvas.fill(r, 10.0, color::faded(theme::close_button(), 0.9));
+    b.canvas.text(theme::FONT_UI, label, r.x + 8.0, b.canvas.baseline(theme::FONT_UI, r.center_y(), size), size, theme::text());
+}
+
+// --- page --------------------------------------------------------------------------------
+
+fn page(mut b : Browser, lay : Layout, now : f32) -> unit {
+    let r : Rect = lay.content;
+    let t : Tab = b.tabs[b.active];
+    b.canvas.shadow(r.offset(0.0, 2.0), theme::CONTENT_RADIUS, 10.0, theme::shadow());
+
+    if t.is_blank() {
+        start_screen(b, r);
+    } elif b.has_content {
+        let frame : Texture = b.content;      // a copy: `b` cannot be both receiver and argument
+        b.canvas.image(frame, r, theme::CONTENT_RADIUS, 1.0);
+    } else {
+        b.canvas.fill(r, theme::CONTENT_RADIUS, color::white());
+    }
+    video::draw(b, lay);
+
+    if t.loading {
+        let w : f32 = geom::max_f(r.w * t.progress, 24.0);
+        b.canvas.push_clip(r);
+        b.canvas.fill(geom::rect(r.x, r.y, w, 3.0), 1.5, theme::accent());
+        b.canvas.pop_clip();
+    }
+
+    if b.status.len() > 0 {
+        let size : f32 = theme::SMALL_FONT_SIZE;
+        let label : str = b.status;
+        let w : f32 = geom::min_f(b.canvas.measure(theme::FONT_UI, label, size) + 20.0, r.w * 0.6);
+        let pill : Rect = geom::rect(r.x + 8.0, r.bottom() - 30.0, w, 22.0);
+        b.canvas.fill_bordered(pill, 8.0, theme::tooltip(), 1.0, theme::border());
+        b.canvas.push_clip(pill.inset(6.0));
+        b.canvas.text(theme::FONT_UI, label, pill.x + 10.0, b.canvas.baseline(theme::FONT_UI, pill.center_y(), size), size, theme::text_dim());
+        b.canvas.pop_clip();
+    }
+}
+
+// What an empty tab shows. TODO(ui): bring back the galaxy home page of the first LumiWeb.
+fn start_screen(mut b : Browser, r : Rect) -> unit {
+    b.canvas.fill(r, theme::CONTENT_RADIUS, theme::surface());
+    let title : str = "LumiWeb";
+    let size : f32 = 34.0;
+    let w : f32 = b.canvas.measure(theme::FONT_UI, title, size);
+    b.canvas.text(theme::FONT_UI, title, r.center_x() - w / 2.0, r.center_y() - 6.0, size, theme::text());
+    let hint : str = f"silnik: {b.engine_name}  ·  Ctrl+L adres  ·  Ctrl+T nowa karta";
+    let hw : f32 = b.canvas.measure(theme::FONT_UI, hint, theme::SMALL_FONT_SIZE);
+    b.canvas.text(theme::FONT_UI, hint, r.center_x() - hw / 2.0, r.center_y() + 24.0, theme::SMALL_FONT_SIZE, theme::text_dim());
+}
+
+// Tab title next to the hovered tab icon.
+fn tooltip(mut b : Browser, lay : Layout) -> unit {
+    let mut index : usize = 0;
+    let mut found : bool = false;
+    for i in 0..b.tabs.len() {
+        if b.hovered == Hit::Tab(i) {
+            index = i;
+            found = true;
+        }
+    }
+    if not found {
+        return;
+    }
+    let label : str = b.tabs[index].label();
+    let size : f32 = theme::SMALL_FONT_SIZE;
+    let max_w : f32 = 320.0;
+    let text_w : f32 = geom::min_f(b.canvas.measure(theme::FONT_UI, label, size), max_w);
+    let tile : Rect = lay.tab(index);
+    let r : Rect = geom::rect(tile.right() + 12.0, tile.center_y() - 14.0, text_w + 22.0, 28.0);
+    b.canvas.shadow(r.offset(0.0, 3.0), 8.0, 8.0, theme::shadow());
+    b.canvas.fill_bordered(r, 8.0, theme::tooltip(), 1.0, theme::border());
+    b.canvas.push_clip(r.inset(8.0));
+    b.canvas.text(theme::FONT_UI, label, r.x + 11.0, b.canvas.baseline(theme::FONT_UI, r.center_y(), size), size, theme::text());
+    b.canvas.pop_clip();
+}
+
+// --- icons (drawn from lines, so they scale) -----------------------------------------------
+
+// `direction` -1 = pointing left (back), 1 = right (forward).
+fn icon_chevron(mut c : Canvas, r : Rect, direction : f32, col : Color) -> unit {
+    let cx : f32 = r.center_x();
+    let cy : f32 = r.center_y();
+    // The tip points in `direction`.
+    c.line(cx - 3.0 * direction, cy - 6.0, cx + 3.0 * direction, cy, 2.0, col);
+    c.line(cx + 3.0 * direction, cy, cx - 3.0 * direction, cy + 6.0, 2.0, col);
+}
+
+fn icon_reload(mut c : Canvas, r : Rect, col : Color) -> unit {
+    let cx : f32 = r.center_x();
+    let cy : f32 = r.center_y();
+    c.arc(cx, cy, 6.5, -PI * 0.35, PI * 1.45, 1.8, col);
+    // Arrow head at the arc's start (top right).
+    c.line(cx + 4.2, cy - 8.6, cx + 5.4, cy - 4.4, 1.8, col);
+    c.line(cx + 5.4, cy - 4.4, cx + 1.2, cy - 3.6, 1.8, col);
+}
+
+fn icon_plus(mut c : Canvas, r : Rect, col : Color) -> unit {
+    c.line(r.center_x() - 7.0, r.center_y(), r.center_x() + 7.0, r.center_y(), 2.0, col);
+    c.line(r.center_x(), r.center_y() - 7.0, r.center_x(), r.center_y() + 7.0, 2.0, col);
+}
+
+fn icon_cross(mut c : Canvas, r : Rect, col : Color, width : f32) -> unit {
+    c.line(r.x, r.y, r.right(), r.bottom(), width, col);
+    c.line(r.right(), r.y, r.x, r.bottom(), width, col);
+}
+
+// Three sliders.
+fn icon_settings(mut c : Canvas, r : Rect, col : Color) -> unit {
+    let x0 : f32 = r.center_x() - 8.0;
+    let x1 : f32 = r.center_x() + 8.0;
+    let knobs : [f32; 3] = [4.0, -3.0, 2.0];
+    for i in 0..3 {
+        let y : f32 = r.center_y() + (i as f32 - 1.0) * 6.0;
+        c.line(x0, y, x1, y, 1.6, col);
+        c.circle(r.center_x() + knobs[i], y, 2.6, theme::sidebar());
+        c.circle(r.center_x() + knobs[i], y, 2.6 - 0.8, col);
+    }
+}
