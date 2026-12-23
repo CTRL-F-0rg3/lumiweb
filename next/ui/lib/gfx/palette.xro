@@ -1,0 +1,24 @@
+// gfx::palette — colour and number registers a theme can change at run time.
+//
+// xore has no global variables, so values every drawing function needs but the
+// user can change (an accent colour, a corner radius…) are kept by lumigfx in
+// numbered registers. The program decides what each number means; it writes them
+// when its theme changes and reads them while drawing:
+//
+//   const ACCENT : u32 = 0;
+//   palette::set_color(ACCENT, color::hex(0x4a90e2));
+//   canvas.fill(r, 8.0, palette::color_at(ACCENT));
+//
+// Unset registers read as transparent / 0.
+
+use import lumigfx;
+use import gfx::color;
+use import gfx::color::Color;
+
+public const REGISTERS : u32 = 256;
+
+public fn set_color(index : u32, c : Color) -> unit { lumigfx::lg_palette_set(index, color::to_rgba(c)); }
+public fn color_at(index : u32) -> Color = color::from_rgba(lumigfx::lg_palette_get(index));
+
+public fn set_value(index : u32, value : f32) -> unit { lumigfx::lg_value_set(index, value); }
+public fn value_at(index : u32) -> f32 = lumigfx::lg_value_get(index);

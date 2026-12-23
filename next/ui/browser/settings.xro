@@ -1,0 +1,437 @@
+// browser::settings — the settings panel: slides in from the right over the page.
+//
+//   ┌──────────────────────────────┐
+//   │ Ustawienia                 × │
+//   │ ▾ Wygląd                     │   sections fold open and shut
+//   │   Tło     ● ● ● ● ● ●        │
+//   │   Akcent  ● ● ● ● ● ● ● ● +  │
+//   │   Gwiazdki [Brak|Mało|…]     │
+//   │ ▸ Układ i karty              │
+//   │ ▸ Start i wyszukiwanie       │
+//   │   …                          │
+//   │ [Przywróć domyślne]          │
+//   └──────────────────────────────┘
+//
+// Every control runs an ordinary action (browser/actions.xro): browser-wide
+// choices go to prefs (PREF_SET / PREF_TEXT), the rest to their feature's own
+// actions (passwords, sessions, power), so the panel holds no settings itself.
+
+use import gfx::color;
+use import gfx::color::Color;
+use import gfx::geom;
+use import gfx::geom::Rect;
+use import gfx::window;
+use crate::browser::actions;
+use crate::browser::power;
+use crate::browser::prefs;
+use crate::browser::state::Browser;
+use crate::browser::theme;
+use crate::browser::ui;
+
+// Sections, top to bottom.
+public const SEC_LOOK : i64 = 0;
+public const SEC_LAYOUT : i64 = 1;
+public const SEC_START : i64 = 2;
+public const SEC_PAGES : i64 = 3;
+public const SEC_PRIVACY : i64 = 4;
+public const SEC_POWER : i64 = 5;
+public const SEC_ADDONS : i64 = 6;
+public const SECTIONS : i64 = 7;
+
+fn section_title(i : i64) -> str {
+    if i == SEC_LOOK { return "Wygląd"; }
+    if i == SEC_LAYOUT { return "Układ i karty"; }
+    if i == SEC_START { return "Start i wyszukiwanie"; }
+    if i == SEC_PAGES { return "Strony i czcionki"; }
+    if i == SEC_PRIVACY { return "Prywatność i hasła"; }
+    if i == SEC_ADDONS { return "Dodatki"; }
+    "Wydajność"
+}
+
+const WIDTH : f32 = 380.0;
+const PAD : f32 = 18.0;
+const HEADER_H : f32 = 52.0;
+const SECTION_H : f32 = 40.0;
+const ROW_GAP : f32 = 14.0;
+const SLIDE_SECONDS : f64 = 0.18;
+
+public struct SettingsPanel {
+    public open : bool,
+    // Opening/closing progress 0..1 and when it last changed.
+    public t : f32,
+    public t_time : f64,
+    public expanded : [bool],
+    public scroll : f32,
+    public content_h : f32,
+    // Where it was drawn, to tell clicks inside from clicks outside.
+    public rect : Rect,
+    // "Przywróć domyślne" was clicked once: the next click does it.
+    public confirm_reset : bool,
+}
+
+public fn new() -> SettingsPanel = SettingsPanel {
+    open: false, t: 0.0, t_time: 0.0,
+    expanded: [true, false, false, false, false, false, false],
+    scroll: 0.0, content_h: 0.0,
+    rect: geom::rect(0.0, 0.0, 0.0, 0.0),
+    confirm_reset: false,
+};
+
+public fn toggle(mut b : Browser) -> unit {
+    let open : bool = not b.settings.open;
+    b.close_overlays();
+    b.settings.open = open;
+    b.settings.t_time = window::time();
+    b.settings.confirm_reset = false;
+    b.dirty = true;
+}
+
+public fn close(mut b : Browser) -> unit {
+    if b.settings.open {
+        b.settings.open = false;
+        b.settings.t_time = window::time();
+        b.dirty = true;
+    }
+}
+
+public fn toggle_section(mut b : Browser, i : i64) -> unit {
+    if i >= 0 and i < SECTIONS {
+        let now : bool = b.settings.expanded[i as usize];
+        b.settings.expanded[i as usize] = not now;
+    }
+}
+
+public fn scroll_by(mut b : Browser, dy : f32) -> unit {
+    let view_h : f32 = b.settings.rect.h - HEADER_H;
+    let max : f32 = geom::max_f(b.settings.content_h - view_h, 0.0);
+    b.settings.scroll = geom::clamp_f(b.settings.scroll + dy, 0.0, max);
+    b.dirty = true;
+}
+
+// The reset button: the first click asks, the second resets.
+public fn reset_clicked(mut b : Browser) -> unit {
+    if b.settings.confirm_reset {
+        b.settings.confirm_reset = false;
+        prefs::reset(b);
+        b.show_toast("Przywrócono domyślne ustawienia wyglądu, wyszukiwania i stron.");
+    } else {
+        b.settings.confirm_reset = true;
+    }
+}
+
+// --- drawing -------------------------------------------------------------------------------
+
+// Eases the slide; true while it is still moving.
+fn advance(mut b : Browser) -> bool {
+    let now : f64 = window::time();
+    let step : f32 = ((now - b.settings.t_time) / SLIDE_SECONDS) as f32;
+    b.settings.t_time = now;
+    let target : f32 = if b.settings.open { 1.0 } else { 0.0 };
+    if b.settings.t < target {
+        b.settings.t = geom::min_f(b.settings.t + step, 1.0);
+    } elif b.settings.t > target {
+        b.settings.t = geom::max_f(b.settings.t - step, 0.0);
+    }
+    b.settings.t != target
+}
+
+// `top`: under the toolbar; `width`/`height`: the window's.
+public fn draw(mut b : Browser, top : f32, width : f32, height : f32) -> unit {
+    if not b.settings.open and b.settings.t <= 0.0 {
+        return;
+    }
+    if advance(b) {
+        b.dirty = true;
+    }
+    let t : f32 = b.settings.t;
+    let eased : f32 = 1.0 - (1.0 - t) * (1.0 - t);
+    let w : f32 = geom::min_f(WIDTH, width - 80.0);
+    let x : f32 = width - w - theme::CONTENT_MARGIN + (1.0 - eased) * (w + 24.0);
+    let r : Rect = geom::rect(x, top, w, height - top - theme::CONTENT_MARGIN);
+    b.settings.rect = r;
+    ui::panel(b, r);
+    ui::zone(b, r, actions::SWALLOW, 0);
+
+    // Header.
+    let title_y : f32 = b.canvas.baseline(theme::FONT_UI, r.y + HEADER_H / 2.0, 17.0);
+    b.canvas.text(theme::FONT_UI, "Ustawienia", r.x + PAD, title_y, 17.0, theme::text());
+    ui::close_button(b, geom::rect(r.right() - PAD - 22.0, r.y + (HEADER_H - 22.0) / 2.0, 22.0, 22.0), actions::OPEN_SETTINGS, 0);
+    b.canvas.fill(geom::rect(r.x, r.y + HEADER_H - 1.0, r.w, 1.0), 0.0, theme::border());
+
+    // Body: sections, scrolled and cut to the panel.
+    let body : Rect = geom::rect(r.x, r.y + HEADER_H, r.w, r.h - HEADER_H);
+    ui::zone(b, body, actions::SCREEN_SCROLL, 2);
+    b.canvas.push_clip(body.inset(1.0));
+    let x0 : f32 = r.x + PAD;
+    let cw : f32 = r.w - PAD * 2.0;
+    let mut y : f32 = body.y + 6.0 - b.settings.scroll;
+    for i in 0..SECTIONS {
+        y = section(b, i, x0, y, cw);
+    }
+    y += 10.0;
+    let reset_label : str = if b.settings.confirm_reset { "Na pewno? Kliknij jeszcze raz" } else { "Przywróć domyślne" };
+    ui::button(b, geom::rect(x0, y, ui::button_width(b, reset_label), 30.0), reset_label, actions::PREF_RESET, 0, false);
+    y += 30.0 + PAD;
+    b.canvas.pop_clip();
+    b.settings.content_h = y + b.settings.scroll - body.y;
+    // The window may have grown since the last scroll.
+    let max : f32 = geom::max_f(b.settings.content_h - body.h, 0.0);
+    if b.settings.scroll > max {
+        b.settings.scroll = max;
+    }
+    let content_h : f32 = b.settings.content_h;
+    let scroll : f32 = b.settings.scroll;
+    ui::scrollbar(b, body, content_h, scroll);
+}
+
+// One section: its header, and its rows when expanded. Returns the y after it.
+fn section(mut b : Browser, i : i64, x : f32, top : f32, w : f32) -> f32 {
+    let header : Rect = geom::rect(x - 8.0, top, w + 16.0, SECTION_H);
+    let open : bool = b.settings.expanded[i as usize];
+    ui::row(b, header, actions::SETTINGS_SECTION, i, 0);
+    // Chevron: ▸ closed, ▾ open.
+    let cx : f32 = x + 5.0;
+    let cy : f32 = header.center_y();
+    if open {
+        b.canvas.line(cx - 4.0, cy - 2.0, cx, cy + 2.0, 1.6, theme::icon());
+        b.canvas.line(cx, cy + 2.0, cx + 4.0, cy - 2.0, 1.6, theme::icon());
+    } else {
+        b.canvas.line(cx - 2.0, cy - 4.0, cx + 2.0, cy, 1.6, theme::icon());
+        b.canvas.line(cx + 2.0, cy, cx - 2.0, cy + 4.0, 1.6, theme::icon());
+    }
+    ui::label(b, geom::rect(x + 18.0, header.y, w - 18.0, header.h), section_title(i), theme::FONT_SIZE + 1.0, theme::text());
+    let mut y : f32 = top + SECTION_H;
+    if open {
+        y += 4.0;
+        if i == SEC_LOOK { y = look(b, x, y, w); }
+        elif i == SEC_LAYOUT { y = layout(b, x, y, w); }
+        elif i == SEC_START { y = start(b, x, y, w); }
+        elif i == SEC_PAGES { y = pages(b, x, y, w); }
+        elif i == SEC_PRIVACY { y = privacy(b, x, y, w); }
+        elif i == SEC_ADDONS { y = addons_section(b, x, y, w); }
+        else { y = performance(b, x, y, w); }
+        y += 6.0;
+    }
+    b.canvas.fill(geom::rect(x, y, w, 1.0), 0.0, theme::border());
+    y + 1.0
+}
+
+// --- the sections ----------------------------------------------------------------------------
+
+fn look(mut b : Browser, x : f32, top : f32, w : f32) -> f32 {
+    let mut y : f32 = caption(b, x, top, w, "Tło okna");
+    let backdrop : i64 = prefs::get(b, prefs::P_BACKDROP);
+    let step : f32 = w / theme::BACKDROPS as f32;
+    for i in 0..theme::BACKDROPS {
+        let cx : f32 = x + step * (i as f32 + 0.5);
+        backdrop_sample(b, cx, y + 16.0, i, i == backdrop);
+        ui::label_centered(b, geom::rect(cx - step / 2.0, y + 34.0, step, 16.0), theme::backdrop_name(i), theme::SMALL_FONT_SIZE,
+            if i == backdrop { theme::text() } else { theme::text_dim() });
+    }
+    y += 56.0;
+    if backdrop == theme::BACKDROP_CUSTOM {
+        let half : f32 = (w - 8.0) / 2.0;
+        color_button(b, geom::rect(x, y, half, 30.0), "Z lewej", prefs::T_BACKDROP_START);
+        color_button(b, geom::rect(x + half + 8.0, y, half, 30.0), "Z prawej", prefs::T_BACKDROP_END);
+        y += 30.0 + ROW_GAP;
+    }
+
+    y = caption(b, x, y, w, "Kolor akcentu");
+    let accent : i64 = prefs::get(b, prefs::P_ACCENT);
+    let count : i64 = theme::ACCENT_CUSTOM + 1;
+    let astep : f32 = w / count as f32;
+    for i in 0..count {
+        let cx : f32 = x + astep * (i as f32 + 0.5);
+        let arg : i64 = actions::pack(prefs::P_ACCENT, i);
+        if i == theme::ACCENT_CUSTOM {
+            // The custom colour asks for a value; it is selected once it has one.
+            ui::swatch(b, cx, y + 14.0, prefs::accent_color(b, i), accent == i, actions::PREF_TEXT, prefs::T_ACCENT);
+            plus(b, cx, y + 14.0);
+        } else {
+            ui::swatch(b, cx, y + 14.0, prefs::accent_color(b, i), accent == i, actions::PREF_SET, arg);
+        }
+    }
+    y += 28.0 + ROW_GAP;
+
+    y = caption(b, x, y, w, "Gwiazdki w tle");
+    y = choice(b, x, y, w, prefs::P_STARS, ["Brak", "Mało", "Średnio", "Dużo"]);
+    y = caption(b, x, y, w, "Kształt kart");
+    choice(b, x, y, w, prefs::P_TAB_SHAPE, ["Koła", "Zaokrąglone kwadraty"])
+}
+
+fn layout(mut b : Browser, x : f32, top : f32, w : f32) -> f32 {
+    let mut y : f32 = caption(b, x, top, w, "Rozmiar interfejsu");
+    y = choice(b, x, y, w, prefs::P_UI_SCALE, percent_labels());
+    let pinned : bool = b.sidebar.pinned;
+    y = switch_row(b, x, y, w, "Przypięty szeroki pasek kart", pinned, actions::SIDEBAR_PIN, 0);
+    let restore : bool = b.sessions.restore;
+    y = switch_row(b, x, y, w, "Przywracaj karty po uruchomieniu", restore, actions::RESTORE_SET, 0);
+    switch_row(b, x, y, w, "Płynne przewijanie kółkiem myszy", prefs::on(b, prefs::P_SMOOTH), actions::PREF_SET, actions::pack(prefs::P_SMOOTH, 0))
+}
+
+fn start(mut b : Browser, x : f32, top : f32, w : f32) -> f32 {
+    let mut y : f32 = caption(b, x, top, w, "Wyszukiwarka");
+    let engine : i64 = prefs::get(b, prefs::P_SEARCH);
+    // Chips, wrapped onto as many lines as they need.
+    let mut cx : f32 = x;
+    for i in 0..prefs::SEARCH_ENGINES {
+        let name : str = prefs::search_name(i);
+        let cw : f32 = ui::chip_width(b, name);
+        if cx + cw > x + w {
+            cx = x;
+            y += 32.0;
+        }
+        let r : Rect = geom::rect(cx, y, cw, 26.0);
+        if i == prefs::SEARCH_CUSTOM {
+            ui::chip(b, r, name, engine == i, actions::PREF_TEXT, prefs::T_SEARCH);
+        } else {
+            ui::chip(b, r, name, engine == i, actions::PREF_SET, actions::pack(prefs::P_SEARCH, i));
+        }
+        cx += cw + 6.0;
+    }
+    y += 26.0 + ROW_GAP;
+    if engine == prefs::SEARCH_CUSTOM {
+        y = text_row(b, x, y, w, "Adres", prefs::T_SEARCH, "");
+    }
+    y = caption(b, x, y, w, "Nowa karta otwiera");
+    y = choice(b, x, y, w, prefs::P_NEW_TAB, ["Ekran startowy", "Stronę domową"]);
+    text_row(b, x, y, w, "Strona domowa", prefs::T_HOME, "")
+}
+
+fn pages(mut b : Browser, x : f32, top : f32, w : f32) -> f32 {
+    let mut y : f32 = caption(b, x, top, w, "Kolory stron");
+    y = choice(b, x, y, w, prefs::P_PAGE_SCHEME, ["Oryginalne", "Ciemne", "Wymuś ciemne"]);
+    y = caption(b, x, y, w, "Domyślne powiększenie stron");
+    y = choice(b, x, y, w, prefs::P_PAGE_ZOOM, percent_labels());
+    y = caption(b, x, y, w, "Rozmiar tekstu stron");
+    y = choice(b, x, y, w, prefs::P_PAGE_FONT_SIZE, ["14 px", "16 px", "18 px", "20 px"]);
+    y = caption(b, x, y, w, "Czcionki");
+    y = text_row(b, x, y, w, "Interfejs", prefs::T_UI_FONT, "systemowa");
+    y = text_row(b, x, y, w, "Strony", prefs::T_PAGE_SANS, "systemowa");
+    y = text_row(b, x, y, w, "Szeryfowa", prefs::T_PAGE_SERIF, "systemowa");
+    text_row(b, x, y, w, "Stała szerokość", prefs::T_PAGE_MONO, "systemowa")
+}
+
+fn privacy(mut b : Browser, x : f32, top : f32, w : f32) -> f32 {
+    let offer : bool = b.passwords.offer_saving;
+    let fill : bool = b.passwords.autofill;
+    let mut y : f32 = switch_row(b, x, top, w, "Proponuj zapisywanie haseł", offer, actions::PW_OFFER_PREF, 0);
+    y = switch_row(b, x, y, w, "Wypełniaj zapisane hasła", fill, actions::PW_AUTOFILL_PREF, 0);
+    // The screens with more to set.
+    let mut cx : f32 = x;
+    let links : [str] = ["Hasła", "Ciasteczka", "Uprawnienia stron", "Historia"];
+    let targets : [i32] = [actions::OPEN_PASSWORDS, actions::OPEN_COOKIES, actions::OPEN_SITES, actions::OPEN_HISTORY];
+    for i in 0..links.len() {
+        let bw : f32 = ui::button_width(b, links[i]);
+        if cx + bw > x + w {
+            cx = x;
+            y += 36.0;
+        }
+        ui::button(b, geom::rect(cx, y, bw, 30.0), links[i], targets[i], 0, false);
+        cx += bw + 6.0;
+    }
+    y + 30.0 + ROW_GAP
+}
+
+// Extensions are managed on their own screen (lumi://dodatki).
+fn addons_section(mut b : Browser, x : f32, top : f32, w : f32) -> f32 {
+    let n : usize = b.extbar.buttons.len();
+    let text : str = if n == 0 { "Rozszerzenia Firefoksa z addons.mozilla.org." }
+        else { f"Przyciski dodatków na pasku adresu: {n}." };
+    ui::label(b, geom::rect(x, top, w, 22.0), text, theme::SMALL_FONT_SIZE, theme::text_dim());
+    let label : str = "Zarządzaj dodatkami";
+    ui::button(b, geom::rect(x, top + 28.0, ui::button_width(b, label), 30.0), label, actions::OPEN_ADDONS, 0, true);
+    top + 58.0 + ROW_GAP
+}
+
+fn performance(mut b : Browser, x : f32, top : f32, w : f32) -> f32 {
+    let low : bool = b.power.low;
+    let mut y : f32 = switch_row(b, x, top, w, "Tryb oszczędny", low, actions::LOW_POWER_SET, 0);
+    y = caption(b, x, y, w, "Usypiaj nieużywane karty po");
+    let sleep : usize = b.power.sleep_index as usize;
+    ui::segments(b, geom::rect(x, y, w, 28.0), power::sleep_labels(), sleep, actions::SLEEP_AFTER, 0);
+    y + 28.0 + ROW_GAP
+}
+
+// --- rows ------------------------------------------------------------------------------------
+
+// A small heading over a control; returns where the control goes.
+fn caption(mut b : Browser, x : f32, y : f32, w : f32, text : str) -> f32 {
+    ui::label(b, geom::rect(x, y, w, 18.0), text, theme::SMALL_FONT_SIZE + 1.0, theme::text_dim());
+    y + 22.0
+}
+
+// A segmented choice of a prefs::P_* setting.
+fn choice(mut b : Browser, x : f32, y : f32, w : f32, p : i64, labels : [str]) -> f32 {
+    let selected : usize = prefs::get(b, p) as usize;
+    ui::segments(b, geom::rect(x, y, w, 28.0), labels, selected, actions::PREF_SET, actions::pack(p, 0));
+    y + 28.0 + ROW_GAP
+}
+
+// A label with a switch at the right end; `action` gets arg_base + 1 to turn it
+// on, arg_base + 0 to turn it off.
+fn switch_row(mut b : Browser, x : f32, y : f32, w : f32, text : str, on : bool, action : i32, arg_base : i64) -> f32 {
+    ui::label(b, geom::rect(x, y, w - 50.0, 28.0), text, theme::FONT_SIZE, theme::text());
+    ui::switch(b, geom::rect(x + w - 44.0, y, 44.0, 28.0), on, action, arg_base);
+    y + 28.0 + ROW_GAP / 2.0
+}
+
+// A label and a text setting's value (or `empty` when it has none); a click asks
+// for a new one.
+fn text_row(mut b : Browser, x : f32, y : f32, w : f32, text : str, t : i64, empty : str) -> f32 {
+    ui::label(b, geom::rect(x, y, 110.0, 28.0), text, theme::FONT_SIZE, theme::text());
+    let value : str = prefs::text(b, t);
+    let shown : str = if value.len() > 0 { value } else { empty };
+    let r : Rect = geom::rect(x + 116.0, y, w - 116.0, 28.0);
+    let hot : bool = ui::is_hot(b, actions::PREF_TEXT, t);
+    b.canvas.fill_bordered(r, 8.0, if hot { theme::field_hover() } else { theme::field() }, 1.0, theme::field_border());
+    ui::label(b, r.inset(8.0), shown, theme::SMALL_FONT_SIZE + 1.0, if value.len() > 0 { theme::text() } else { theme::text_dim() });
+    ui::zone(b, r, actions::PREF_TEXT, t);
+    y + 28.0 + ROW_GAP / 2.0
+}
+
+// A button showing a custom colour; a click asks for a new one.
+fn color_button(mut b : Browser, r : Rect, text : str, t : i64) -> unit {
+    let hot : bool = ui::is_hot(b, actions::PREF_TEXT, t);
+    b.canvas.fill_bordered(r, 8.0, if hot { theme::surface_active() } else { theme::surface_hover() }, 1.0, theme::border());
+    let c : Color = color::hex(prefs::parse_color(prefs::text(b, t)) ?? 0);
+    b.canvas.circle(r.x + 16.0, r.center_y(), 7.0, c);
+    ui::label(b, geom::rect(r.x + 30.0, r.y, r.w - 34.0, r.h), f"{text}: {prefs::text(b, t)}", theme::SMALL_FONT_SIZE + 1.0, theme::text());
+    ui::zone(b, r, actions::PREF_TEXT, t);
+}
+
+// A background choice: a small disc with its gradient (left to right) and a star.
+fn backdrop_sample(mut b : Browser, cx : f32, cy : f32, i : i64, selected : bool) -> unit {
+    let arg : i64 = actions::pack(prefs::P_BACKDROP, i);
+    let hot : bool = ui::is_hot(b, actions::PREF_SET, arg);
+    if selected {
+        b.canvas.circle(cx, cy, 16.0, theme::accent());
+    } elif hot {
+        b.canvas.circle(cx, cy, 16.0, theme::surface_active());
+    }
+    let disc : Rect = geom::rect(cx - 13.0, cy - 13.0, 26.0, 26.0);
+    b.canvas.gradient(disc, 13.0, backdrop_stops(b, i));
+    b.canvas.circle(cx + 4.0, cy - 4.0, 1.2, color::hex_alpha(0xffffff, 0.8));
+    ui::zone(b, disc.inset(-3.0), actions::PREF_SET, arg);
+}
+
+fn backdrop_stops(b : Browser, i : i64) -> [color::Stop] {
+    let start : u32 = prefs::parse_color(prefs::text(b, prefs::T_BACKDROP_START)) ?? 0x2a3a5a;
+    let end : u32 = prefs::parse_color(prefs::text(b, prefs::T_BACKDROP_END)) ?? 0x120f1c;
+    theme::backdrop_preview(i, start, end)
+}
+
+// A "+" over the custom colour's swatch.
+fn plus(mut b : Browser, cx : f32, cy : f32) -> unit {
+    b.canvas.line(cx - 4.0, cy, cx + 4.0, cy, 1.6, theme::text());
+    b.canvas.line(cx, cy - 4.0, cx, cy + 4.0, 1.6, theme::text());
+}
+
+fn percent_labels() -> [str] {
+    let list : [i64] = prefs::scales();
+    let mut labels : [str] = [];
+    for i in 0..list.len() {
+        labels.push(f"{list[i]}%");
+    }
+    labels
+}

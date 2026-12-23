@@ -44,6 +44,16 @@ pub struct WindowSlot {
     pub target: WindowTarget,
     pub cursor_x: f32,
     pub cursor_y: f32,
+    /// The program's own zoom on top of the system's scale factor (1 = none), for
+    /// a "size of the interface" setting: `scale()` is what logical units mean.
+    pub zoom: f32,
+}
+
+impl WindowSlot {
+    /// Physical pixels per logical unit: the system's scale factor times `zoom`.
+    pub fn scale(&self) -> f32 {
+        self.window.scale_factor() as f32 * self.zoom
+    }
 }
 
 #[derive(Debug)]
@@ -118,7 +128,7 @@ impl App {
                 target
             }
         };
-        Ok(self.windows.insert(WindowSlot { window, target, cursor_x: 0.0, cursor_y: 0.0 }))
+        Ok(self.windows.insert(WindowSlot { window, target, cursor_x: 0.0, cursor_y: 0.0, zoom: 1.0 }))
     }
 
     fn push(&mut self, event: Event) {

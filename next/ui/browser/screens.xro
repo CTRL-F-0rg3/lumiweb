@@ -12,6 +12,7 @@ use import gfx::geom;
 use import gfx::geom::Rect;
 use crate::browser::backdrop;
 use crate::browser::actions;
+use crate::browser::addons;
 use crate::browser::cookies;
 use crate::browser::passwords;
 use crate::browser::downloads;
@@ -36,6 +37,7 @@ public fn url_for(page : i32) -> str {
     if page == tab::PAGE_SESSIONS { return "lumi://sesje"; }
     if page == tab::PAGE_COOKIES { return "lumi://ciasteczka"; }
     if page == tab::PAGE_PASSWORDS { return "lumi://hasla"; }
+    if page == tab::PAGE_ADDONS { return "lumi://dodatki"; }
     ""
 }
 
@@ -48,6 +50,7 @@ public fn title_for(page : i32) -> str {
     if page == tab::PAGE_SESSIONS { return "Sesje i karty"; }
     if page == tab::PAGE_COOKIES { return "Ciasteczka i dane stron"; }
     if page == tab::PAGE_PASSWORDS { return "Hasła"; }
+    if page == tab::PAGE_ADDONS { return "Dodatki"; }
     ""
 }
 
@@ -69,6 +72,7 @@ public fn page_for_url(url : str) -> i32 {
     if url == "lumi://sessions" { return tab::PAGE_SESSIONS; }
     if url == "lumi://cookies" { return tab::PAGE_COOKIES; }
     if url == "lumi://hasła" or url == "lumi://passwords" or url == "lumi://logins" { return tab::PAGE_PASSWORDS; }
+    if url == "lumi://addons" or url == "lumi://extensions" or url == "lumi://rozszerzenia" { return tab::PAGE_ADDONS; }
     tab::PAGE_WEB
 }
 
@@ -111,7 +115,7 @@ public fn show_in(mut b : Browser, i : usize, page : i32) -> unit {
     b.address.set_text(url);
     b.update_title();
     refresh(b, page);
-    if page == tab::PAGE_HISTORY or page == tab::PAGE_NOTES or page == tab::PAGE_PASSWORDS {
+    if page == tab::PAGE_HISTORY or page == tab::PAGE_NOTES or page == tab::PAGE_PASSWORDS or page == tab::PAGE_ADDONS {
         b.focus_query();
     }
     b.dirty = true;
@@ -126,6 +130,7 @@ public fn refresh(mut b : Browser, page : i32) -> unit {
     elif page == tab::PAGE_SESSIONS { sessions::refresh(b); }
     elif page == tab::PAGE_COOKIES { cookies::refresh(b); }
     elif page == tab::PAGE_PASSWORDS { passwords::refresh(b); }
+    elif page == tab::PAGE_ADDONS { addons::refresh(b); }
 }
 
 // Draws the screen of the active tab into `r` (the content area).
@@ -146,6 +151,7 @@ public fn draw(mut b : Browser, page : i32, r : Rect) -> unit {
     elif page == tab::PAGE_SESSIONS { end = sessions::draw(b, column, top); }
     elif page == tab::PAGE_COOKIES { end = cookies::draw(b, column, top); }
     elif page == tab::PAGE_PASSWORDS { end = passwords::draw(b, column, top); }
+    elif page == tab::PAGE_ADDONS { end = addons::draw(b, column, top); }
     b.canvas.pop_clip();
     b.screen_content_h = end + b.screen_scroll - r.y + theme::SCREEN_PADDING;
     let max_scroll : f32 = geom::max_f(b.screen_content_h - r.h, 0.0);

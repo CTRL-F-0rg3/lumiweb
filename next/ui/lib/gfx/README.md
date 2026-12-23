@@ -29,13 +29,14 @@ Pełny przykład jest w `ui/examples/gfx_demo` (`xore run main.xore`).
 
 | moduł | co jest w środku |
 |---|---|
-| `window` | okno, pętla zdarzeń (`pump`, `next_event`), `Event`, stałe klawiszy, przycisków i kursorów, `capture` do PNG |
+| `window` | okno, pętla zdarzeń, `set_zoom` (skala całego interfejsu) (`pump`, `next_event`), `Event`, stałe klawiszy, przycisków i kursorów, `capture` do PNG |
 | `canvas` | `fill`, `fill_bordered`, `stroke`, `shadow`, `circle`, `line`, `arc`, `image`, `text`, `measure`, `push_clip`/`pop_clip` |
 | `text` | `Font`: ładowanie (fontconfig), czcionki zapasowe, cache glifów w atlasie, `next_char` (UTF-8) |
 | `texture` | `Texture`: tworzenie, zapis pikseli, wczytywanie i dekodowanie obrazów |
 | `color` | `Color`, `hex`, `hex_alpha`, `mix`, `faded` |
 | `geom` | `Rect` (`contains`, `inset`, `centered`, `intersect`…), `min_f`/`max_f`/`clamp_f` |
 | `anim` | `Anim`: płynne przejścia niezależne od liczby klatek, funkcje easing |
+| `palette` | rejestry kolorów i liczb, które program zmienia w trakcie działania (motyw ustawiany przez użytkownika) |
 | `shader` | shader WGSL i format wierzchołka |
 
 ## Zasady

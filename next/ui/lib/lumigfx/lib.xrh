@@ -38,7 +38,9 @@ public extern fn lg_window_open(title : str, title_len : usize, width : u32, hei
 public extern fn lg_window_close(window : u32) -> unit;
 public extern fn lg_window_width(window : u32) -> u32;
 public extern fn lg_window_height(window : u32) -> u32;
-public extern fn lg_window_scale(window : u32) -> f32;
+public extern fn lg_window_scale(window : u32) -> f32;          // physical px per logical unit (with the zoom)
+public extern fn lg_window_device_scale(window : u32) -> f32;   // the system's scale only
+public extern fn lg_window_set_zoom(window : u32, zoom : f32) -> unit;
 public extern fn lg_window_refresh_hz(window : u32) -> f32;   // monitor refresh rate (0 = no window)
 public extern fn lg_window_is_maximized(window : u32) -> u32;
 public extern fn lg_window_request_redraw(window : u32) -> unit;
@@ -85,3 +87,9 @@ public extern fn lg_image_width(image : u32) -> u32;
 public extern fn lg_image_height(image : u32) -> u32;
 public extern fn lg_image_pixels(image : u32) -> usize;
 public extern fn lg_image_free(image : u32) -> unit;
+
+// --- palette: colour (0xRRGGBBAA) and number registers a theme can change at run time
+public extern fn lg_palette_set(index : u32, rgba : u32) -> unit;
+public extern fn lg_palette_get(index : u32) -> u32;
+public extern fn lg_value_set(index : u32, value : f32) -> unit;
+public extern fn lg_value_get(index : u32) -> f32;

@@ -5,11 +5,13 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use serde_json::{json, Value};
+
 use euclid::Scale;
 use http::header::{HeaderMap, HeaderValue, LOCATION};
 use http::StatusCode;
 use lumi_engine_common::{kind, Events, Pixels};
-use lumi_webext::{Decision, Registry};
+use lumi_webext::{Decision, Host};
 use lumi_sitepolicy::key;
 use servo::{
     CreateNewWebViewRequest, Cursor, LoadStatus, NavigationRequest, PermissionFeature, PermissionRequest, PixelFormat,
@@ -19,7 +21,8 @@ use servo::{
 
 use crate::blocker::{self, Blocker};
 use crate::downloads;
-use crate::extensions;
+use crate::extension_api::{self, Tabs};
+use crate::extensions::{self, ExtensionPages, ViewIds};
 use crate::logins::Logins;
 use url::Url;
 
@@ -32,16 +35,21 @@ struct Favicon {
 
 pub struct Delegate {
     pub events: Events,
-    /// Servo's WebView ids → our view handles.
-    ids: RefCell<HashMap<WebViewId, u32>>,
+    /// Servo's WebView ids → our view handles (shared with the moz-extension handler).
+    ids: ViewIds,
+    /// Which WebViews show extensions' own pages (see extensions::ExtensionPages).
+    pub extension_pages: ExtensionPages,
     favicons: RefCell<HashMap<u32, Favicon>>,
     /// WebViews created by pages (window.open), waiting to be registered by the engine.
     opened: RefCell<Vec<(WebView, Rc<SoftwareRenderingContext>)>>,
     /// Size and scale for views created by pages: the size of the last view we made.
     default_size: Cell<(u32, u32, f32)>,
     print_console: bool,
-    /// Installed Firefox extensions (their network rules are applied here).
-    extensions: Arc<Registry>,
+    /// Installed Firefox extensions (their network rules are applied here, and
+    /// they hear of tab changes).
+    pub host: Arc<Host>,
+    /// What extensions see of the views.
+    pub tabs: Tabs,
     /// Views whose current page an extension let through entirely
     /// (declarativeNetRequest `allowAllRequests`).
     allow_all: RefCell<HashSet<WebViewId>>,
@@ -57,15 +65,17 @@ pub struct Delegate {
 }
 
 impl Delegate {
-    pub fn new(events: Events, extensions: Arc<Registry>, blocker: Blocker) -> Self {
+    pub fn new(events: Events, ids: ViewIds, extension_pages: ExtensionPages, host: Arc<Host>, blocker: Blocker) -> Self {
         Self {
             events,
-            ids: RefCell::default(),
+            ids,
+            extension_pages,
             favicons: RefCell::default(),
             opened: RefCell::default(),
             default_size: Cell::new((800, 600, 1.0)),
             print_console: std::env::var_os("LUMIWEB_CONSOLE").is_some(),
-            extensions,
+            host,
+            tabs: Tabs::default(),
             allow_all: RefCell::default(),
             blocker,
             blocked: RefCell::default(),
@@ -97,11 +107,12 @@ impl Delegate {
     }
 
     pub fn register(&self, webview: WebViewId, id: u32) {
-        self.ids.borrow_mut().insert(webview, id);
+        self.ids.lock().unwrap().insert(webview, id);
     }
 
     pub fn unregister(&self, webview: WebViewId) {
-        if let Some(id) = self.ids.borrow_mut().remove(&webview) {
+        let removed = self.ids.lock().unwrap().remove(&webview);
+        if let Some(id) = removed {
             self.favicons.borrow_mut().remove(&id);
             self.blocked.borrow_mut().remove(&id);
         }
@@ -134,7 +145,16 @@ impl Delegate {
     }
 
     fn id(&self, webview: &WebView) -> u32 {
-        self.ids.borrow().get(&webview.id()).copied().unwrap_or(0)
+        self.ids.lock().unwrap().get(&webview.id()).copied().unwrap_or(0)
+    }
+
+    /// tabs.onUpdated for extensions, when the view is a tab.
+    fn tab_updated(&self, webview: &WebView, change: Value) {
+        let id = self.id(webview);
+        if self.tabs.is_tab(id) {
+            let tab = extension_api::tab_json(id, webview, &self.tabs);
+            self.host.hub.event(None, "tabs.onUpdated", json!([id, change, tab]));
+        }
     }
 }
 
@@ -175,7 +195,7 @@ impl WebViewDelegate for Delegate {
         } else {
             webview.url().and_then(|u| u.host_str().map(String::from))
         };
-        let mut decision = extensions::decide(&self.extensions, request, page_host.as_deref());
+        let mut decision = extensions::decide(&self.host, request, page_host.as_deref());
         if decision == Decision::Continue && blocker::enabled_for(page_host.as_deref()) {
             decision = extensions::decide_with(request, page_host.as_deref(), |r| self.blocker.decide(r));
         }
@@ -244,10 +264,13 @@ impl WebViewDelegate for Delegate {
     }
 
     fn notify_url_changed(&self, webview: WebView, url: Url) {
+        extensions::note_page(&self.extension_pages, webview.id(), &url);
+        self.tab_updated(&webview, json!({ "url": url.as_str() }));
         self.events.push_text(kind::URL_CHANGED, self.id(&webview), url.to_string());
     }
 
     fn notify_page_title_changed(&self, webview: WebView, title: Option<String>) {
+        self.tab_updated(&webview, json!({ "title": title.as_deref().unwrap_or("") }));
         self.events.push_text(kind::TITLE_CHANGED, self.id(&webview), title.unwrap_or_default());
     }
 
@@ -260,11 +283,15 @@ impl WebViewDelegate for Delegate {
         // Servo reports stages, not bytes; map them to rough progress values.
         match status {
             LoadStatus::Started => {
+                self.tabs.set_loading(id, true);
+                self.tab_updated(&webview, json!({ "status": "loading" }));
                 self.events.push(kind::LOAD_STARTED, id);
                 self.events.push_value(kind::LOAD_PROGRESS, id, 0.15);
             }
             LoadStatus::HeadParsed => self.events.push_value(kind::LOAD_PROGRESS, id, 0.6),
             LoadStatus::Complete | LoadStatus::Stopped => {
+                self.tabs.set_loading(id, false);
+                self.tab_updated(&webview, json!({ "status": "complete" }));
                 if webview.favicon().is_none() {
                     webview.evaluate_javascript(RETRY_SVG_FAVICON, |_| {});
                 }

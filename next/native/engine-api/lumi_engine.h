@@ -26,7 +26,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define LW_ENGINE_ABI_VERSION 3
+#define LW_ENGINE_ABI_VERSION 4
 
 /* ---- lifecycle ------------------------------------------------------------------ */
 
@@ -211,5 +211,48 @@ uint32_t lw_engine_limit_cookies(const uint8_t *site, size_t len, int64_t max_se
  * Saving and encrypting logins is the browser's job (lumicore), not the engine's. */
 uint32_t lw_view_fill_login(uint32_t view, const uint8_t *user, size_t user_len,
                             const uint8_t *password, size_t password_len);
+
+/* ---- page appearance (appended in ABI 4) ------------------------------------------- */
+
+/* Fonts web pages get when they ask for a generic family (or none): family names
+ * as fontconfig knows them, "" = the system's choice; `size` = the default text
+ * size in CSS px (0 = 16). Applies to pages loaded or reloaded afterwards. */
+void lw_engine_set_page_fonts(const uint8_t *sans, size_t sans_len,
+                              const uint8_t *serif, size_t serif_len,
+                              const uint8_t *mono, size_t mono_len, uint32_t size);
+
+/* ---- extensions (appended in ABI 4) -------------------------------------------------- */
+
+#define LW_EVENT_VIEW_ACTIVATE       19  /* an extension asks to show tab `view` */
+#define LW_EVENT_EXTENSIONS_CHANGED  20  /* toolbar buttons changed: ask lw_engine_extension_buttons again */
+#define LW_EVENT_NOTIFY              21  /* an extension's notification: text = "title\tmessage" */
+
+/* Loads the extensions folder (<profile>/extensions) again: starts new or switched-on
+ * extensions, stops removed or switched-off ones. Installing is the browser's job. */
+void lw_engine_reload_extensions(void);
+
+/* Toolbar buttons of extensions for tab `view`, one line each:
+ * "uuid\tname\ttitle\ticon file\tbadge text\tbadge colour 0xRRGGBBAA\tpopup URL"
+ * (icon file: a path on disk, "" = none; popup URL "" = the button has no popup).
+ * Valid until the next call that returns a string. */
+const char *lw_engine_extension_buttons(uint32_t view);
+
+/* A button without a popup was clicked while tab `view` was shown (action.onClicked).
+ * A button with a popup: the browser opens the popup URL in a view of its own. */
+void lw_engine_extension_click(const uint8_t *uuid, size_t len, uint32_t view);
+
+/* moz-extension:// URL of the options page of the extension with id `id` (its
+ * manifest id or folder name), "" if it has none or is not running. */
+const char *lw_engine_extension_options_url(const uint8_t *id, size_t len);
+
+/* Keyboard commands of extensions (manifest "commands"), one line each:
+ * "uuid\tcommand name\tsuggested shortcut (\"Ctrl+Shift+Y\", \"\" = none)\tdescription".
+ * "_execute_action" (and _execute_browser_action) means: open the button's popup,
+ * which the browser does itself. Valid until the next call that returns a string. */
+const char *lw_engine_extension_commands(void);
+
+/* The user pressed the shortcut of command `name` while tab `view` was shown
+ * (commands.onCommand in the extension). */
+void lw_engine_extension_command(const uint8_t *uuid, size_t uuid_len, const uint8_t *name, size_t name_len, uint32_t view);
 
 #endif

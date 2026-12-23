@@ -28,6 +28,9 @@ public const PERMISSION_REQUEST : i32 = 15;   // `text` = "<key>\t<domain>", `va
 public const DOWNLOAD_REQUESTED : i32 = 16;   // `text` = URL of a file to save
 public const BLOCKED_COUNT : i32 = 17;        // `value` = requests blocked on the page so far
 public const LOGIN_SUBMITTED : i32 = 18;      // `text` = "origin\tuser\tpassword" (password may hold tabs)
+public const VIEW_ACTIVATE : i32 = 19;        // an extension asks to show tab `view`
+public const EXTENSIONS_CHANGED : i32 = 20;   // extension buttons changed: read extension_buttons() again
+public const NOTIFY : i32 = 21;               // an extension's notification: `text` = "title\tmessage"
 
 // Per-site setting values (LW_SITE_* in lumi_engine.h).
 public const SITE_DEFAULT : i32 = 0;
@@ -64,6 +67,12 @@ public const SCHEME_DARK : u32 = 1;        // prefers-color-scheme: dark
 public const SCHEME_FORCE_DARK : u32 = 2;  // dark, and light pages get darkened too
 
 public fn set_color_scheme(scheme : u32) -> unit { engine::lw_engine_set_color_scheme(scheme); }
+
+// Fonts pages get for sans-serif/serif/monospace ("" = the system's) and their
+// default text size in CSS px; for pages loaded afterwards.
+public fn set_page_fonts(sans : str, serif : str, mono : str, size : u32) -> unit {
+    engine::lw_engine_set_page_fonts(sans, sans.len(), serif, serif.len(), mono, mono.len(), size);
+}
 
 public fn spin() -> unit { engine::lw_engine_spin(); }
 public fn shutdown() -> unit { engine::lw_engine_shutdown(); }
@@ -179,3 +188,20 @@ public fn url(view : u32) -> str = if view == 0 { "" } else { f"{engine::lw_view
 public fn title(view : u32) -> str = if view == 0 { "" } else { f"{engine::lw_view_title(view)}" };
 public fn can_go_back(view : u32) -> bool = view != 0 and engine::lw_view_can_go_back(view) != 0;
 public fn can_go_forward(view : u32) -> bool = view != 0 and engine::lw_view_can_go_forward(view) != 0;
+
+// --- extensions ---------------------------------------------------------------------------
+
+// Loads <profile>/extensions again (after installing, switching or removing one).
+public fn reload_extensions() -> unit { engine::lw_engine_reload_extensions(); }
+// Toolbar buttons for tab `view`, one line each: "uuid\tname\ttitle\ticon file\tbadge\t
+// badge colour 0xRRGGBBAA\tpopup URL" (popup "" = the click goes to the extension).
+public fn extension_buttons(view : u32) -> str = f"{engine::lw_engine_extension_buttons(view)}";
+public fn extension_click(uuid : str, view : u32) -> unit { engine::lw_engine_extension_click(uuid, uuid.len(), view); }
+// moz-extension:// URL of the options page of the extension with id `id` ("" = none).
+public fn extension_options_url(id : str) -> str = f"{engine::lw_engine_extension_options_url(id, id.len())}";
+// Keyboard commands of extensions: "uuid\tname\tshortcut\tdescription" lines
+// (name "_execute_action": open the button's popup).
+public fn extension_commands() -> str = f"{engine::lw_engine_extension_commands()}";
+public fn extension_command(uuid : str, name : str, view : u32) -> unit {
+    engine::lw_engine_extension_command(uuid, uuid.len(), name, name.len(), view);
+}

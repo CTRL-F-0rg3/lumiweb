@@ -24,6 +24,7 @@ use import gfx::geom::Rect;
 use import gfx::window;
 use import gfx::window::Event;
 use crate::browser::actions;
+use crate::browser::extbar;
 use crate::browser::menu;
 use crate::browser::state::Browser;
 use crate::browser::strings;
@@ -116,6 +117,7 @@ public fn load(mut b : Browser) -> unit {
         "f9 = reader",
         "ctrl+shift+n = add-note",
         "ctrl+q = quit",
+        "ctrl+, = settings",
     ];
     for i in 0..defaults.len() {
         add_shortcut_line(k, defaults[i], "");
@@ -195,7 +197,8 @@ fn add_shortcut_line(mut k : Keys, line : str, file : str) -> unit {
 fn same_keys(a : Binding, b : Binding) -> bool = a.mods == b.mods and a.key == b.key and a.codepoint == b.codepoint;
 
 // "ctrl+shift+t" → a binding without an action; none if a part is unknown.
-fn parse_spec(spec : str) -> Binding? {
+// Also used for extensions' shortcuts (extbar.xro), written "Ctrl+Shift+Y".
+public fn parse_spec(spec : str) -> Binding? {
     let lower : str = strings::lower(spec);
     let mut key_part : str = lower;
     let mut mod_part : str = "";
@@ -359,20 +362,28 @@ public fn shortcut(mut b : Browser, e : Event) -> bool {
     if e.kind != window::KEY_DOWN {
         return false;
     }
-    let mods : u32 = e.mods & MODS;
     for i in 0..b.keys.bindings.len() {
         let k : Binding = b.keys.bindings[i];
-        let hit : bool = if k.key != 0 { e.key == k.key and mods == k.mods }
-            // Characters such as '+' need Shift on many layouts: Shift is ignored for them.
-            elif is_letter(k.codepoint) { e.codepoint == k.codepoint and mods == k.mods }
-            else { e.codepoint == k.codepoint and (mods & NO_SHIFT) == (k.mods & NO_SHIFT) };
-        if hit {
+        if matches(k, e) {
             actions::run(b, k.action, -1);
             return true;
         }
     }
-    false
+    // Then the shortcuts extensions ask for (the browser's own win).
+    extbar::shortcut(b, e)
 }
+
+// Is the key press `e` the shortcut `k`?
+public fn matches(k : Binding, e : Event) -> bool {
+    let mods : u32 = e.mods & MODS;
+    if k.key != 0 { e.key == k.key and mods == k.mods }
+    // Characters such as '+' need Shift on many layouts: Shift is ignored for them.
+    elif is_letter(k.codepoint) { lower_letter(e.codepoint) == k.codepoint and mods == k.mods }
+    else { e.codepoint == k.codepoint and (mods & NO_SHIFT) == (k.mods & NO_SHIFT) }
+}
+
+// With Shift held a letter may come as a capital.
+fn lower_letter(cp : u32) -> u32 = if cp >= 'A' as u32 and cp <= 'Z' as u32 { cp + 32 } else { cp };
 
 fn is_letter(cp : u32) -> bool = cp >= 'a' as u32 and cp <= 'z' as u32;
 

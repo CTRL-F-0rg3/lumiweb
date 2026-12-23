@@ -71,3 +71,23 @@ UI wypełnia przez `lw_engine_set_site_setting`, jest tą samą mapą, którą w
   (Ctrl+C/V) działa dalej, bo nie idzie przez to API.
 - `dom/webrtc/rtcpeerconnection.rs`, konstruktor: `NotAllowedError`, chyba że strona ma
   zezwolenie na „webrtc”. Domyślnie zablokowane, bo WebRTC zdradza lokalny i publiczny IP.
+
+## servo-net 0.9.0
+
+### Strony wtyczek bez CORS (jak w Firefoksie)
+
+Pliki `protocols/mod.rs` i `fetch/methods.rs`. Firefox pozwala stronom wtyczki (tło,
+okienko, ustawienia) pobierać strony, do których manifest prosi o dostęp
+(`host_permissions`), bez CORS i z ciasteczkami tych stron. Tak działa np. Proton Pass
+(`fetch("https://pass.proton.me/api/…", {credentials: "include"})` z tła). W Servo takie
+zapytanie z pochodzenia `moz-extension://…` kończyło się błędem CORS.
+
+Poprawka: `ProtocolHandler` ma nową metodę `allows_fetch_without_cors(request)`
+(domyślnie `false`), a `main_fetch` traktuje zapytanie http(s) jak zapytanie z tego
+samego pochodzenia, gdy handler schematu, z którego pochodzi strona, się zgodzi.
+Odpowiada tylko `moz-extension` (`engine-servo/src/extensions.rs`). Strony schematów
+spoza listy „specjalnych” mają w Servo pochodzenie nieprzezroczyste (bez nazwy hosta),
+więc wtyczkę rozpoznaje po WebView, z którego jest zapytanie (silnik pamięta, które
+widoki pokazują strony wtyczek: tło, okienka, karty `moz-extension://`), i wymaga
+nieprzezroczystego pochodzenia (zwykła strona w takim widoku go nie ma). Potem sprawdza
+uprawnienia wtyczki (`Extension::has_host_access`).

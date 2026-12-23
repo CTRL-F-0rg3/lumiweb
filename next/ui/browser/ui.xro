@@ -261,6 +261,33 @@ public fn segments(mut b : Browser, r : Rect, labels : [str], selected : usize, 
     }
 }
 
+// An on/off switch; a click runs `action` with arg_base + 1 to turn it on,
+// arg_base + 0 to turn it off.
+public fn switch(mut b : Browser, r : Rect, on : bool, action : i32, arg_base : i64) -> unit {
+    let arg : i64 = arg_base + if on { 0 } else { 1 };
+    let hot : bool = is_hot(b, action, arg);
+    let track : Rect = r.centered(34.0, 20.0);
+    let bg : Color = if on { theme::accent() } elif hot { theme::surface_active() } else { theme::surface_hover() };
+    b.canvas.fill_bordered(track, 10.0, bg, 1.0, theme::border());
+    let knob_x : f32 = if on { track.right() - 10.0 } else { track.x + 10.0 };
+    b.canvas.circle(knob_x, track.center_y(), 7.0, theme::text());
+    zone(b, r, action, arg);
+}
+
+// A round colour sample to choose; `selected` gets a ring.
+public fn swatch(mut b : Browser, cx : f32, cy : f32, c : Color, selected : bool, action : i32, arg : i64) -> unit {
+    let r : Rect = geom::rect(cx - 13.0, cy - 13.0, 26.0, 26.0);
+    let hot : bool = is_hot(b, action, arg);
+    if selected {
+        b.canvas.circle(cx, cy, 13.0, theme::text());
+    } elif hot {
+        b.canvas.circle(cx, cy, 13.0, theme::surface_active());
+    }
+    b.canvas.circle(cx, cy, 10.5, theme::panel());
+    b.canvas.circle(cx, cy, 9.0, c);
+    zone(b, r, action, arg);
+}
+
 // A floating surface (menus, popovers, dialogs).
 public fn panel(mut b : Browser, r : Rect) -> unit {
     b.canvas.shadow(r.offset(0.0, 6.0), 12.0, 18.0, theme::shadow());

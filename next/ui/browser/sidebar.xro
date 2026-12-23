@@ -213,7 +213,7 @@ fn hover_fill(mut b : Browser, r : Rect, hot : bool, radius : f32) -> unit {
 fn tile(mut b : Browser, r : Rect, w : f32, t : f32, action : i32, text : str) -> unit {
     let row : Rect = geom::rect(r.x, r.y, geom::max_f(r.w, (w - r.x - 8.0) * t + r.w * (1.0 - t)), r.h);
     let hot : bool = ui::is_hot(b, action, 0);
-    hover_fill(b, row, hot, theme::TAB_RADIUS);
+    hover_fill(b, row, hot, theme::tab_corner(row.h));
     if t > 0.3 {
         let text_r : Rect = geom::rect(r.right() + 6.0, r.y, w - r.right() - 16.0, r.h);
         ui::label(b, text_r, text, theme::FONT_SIZE, color::faded(theme::text(), t));
@@ -295,12 +295,12 @@ fn tab_row(mut b : Browser, i : usize, depth : i32, y : f32, w : f32, t : f32, n
     // Every tab sits in a round disc with a thin ring; the active one has an accent
     // ring. When the sidebar is wide, the highlight grows into a pill around the title.
     if is_active {
-        b.canvas.fill(row, theme::TAB_RADIUS, theme::surface_active());
+        b.canvas.fill(row, theme::tab_corner(row.h), theme::surface_active());
     } elif hot {
-        b.canvas.fill(row, theme::TAB_RADIUS, theme::surface_hover());
+        b.canvas.fill(row, theme::tab_corner(row.h), theme::surface_hover());
     }
     let disc : Rect = tile_r.centered(theme::TAB_SIZE - 2.0, theme::TAB_SIZE - 2.0);
-    b.canvas.fill_bordered(disc, disc.w / 2.0, theme::tab_disc(), 1.0, if is_active { theme::tab_ring_active() } else { theme::tab_ring() });
+    b.canvas.fill_bordered(disc, theme::tab_corner(disc.w), theme::tab_disc(), 1.0, if is_active { theme::tab_ring_active() } else { theme::tab_ring() });
 
     let icon : Rect = tile_r.centered(theme::FAVICON_SIZE, theme::FAVICON_SIZE);
     if tab.has_favicon {

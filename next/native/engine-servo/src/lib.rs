@@ -12,6 +12,7 @@ mod blocker;
 mod compat;
 mod delegate;
 mod downloads;
+mod extension_api;
 mod extensions;
 mod features;
 mod input;
@@ -65,6 +66,8 @@ pub struct ServoEngine {
     views: Vec<Option<View>>,
     /// Last id handed out by `eval`.
     next_eval: u32,
+    /// Content scripts, background pages and button state of extensions.
+    extensions: extension_api::State,
 }
 
 impl ServoEngine {
@@ -83,6 +86,7 @@ impl ServoEngine {
     /// Builds the view's WebView on its first navigation.
     fn build_webview(&mut self, id: u32, url: url::Url) {
         let Some(view) = self.view(id) else { return };
+        let page = url.clone();
         let webview = WebViewBuilder::new(&self.servo, view.context.clone() as Rc<dyn RenderingContext>)
             .url(url)
             .hidpi_scale_factor(Scale::new(view.scale))
@@ -91,9 +95,11 @@ impl ServoEngine {
             .build();
         self.scheme.apply(&webview);
         self.delegate.register(webview.id(), id);
+        extensions::note_page(&self.delegate.extension_pages, webview.id(), &page);
         if let Some(view) = self.view_mut(id) {
             view.webview = Some(webview);
         }
+        self.tab_created(id);
     }
 
     fn send(&self, id: u32, event: InputEvent) {
@@ -125,11 +131,13 @@ impl Engine for ServoEngine {
             std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create profile {profile_dir}: {e}"))?;
             opts.config_dir = Some(dir);
         }
-        let extensions = extensions::load(profile_dir);
+        let extensions = extensions::load(profile_dir, Box::new(move || waker.wake()));
+        let ids = extensions::ViewIds::default();
+        let pages = extensions::ExtensionPages::default();
         let blocker = blocker::Blocker::start(profile_dir, waker);
         let servo = ServoBuilder::default()
             .opts(opts)
-            .protocol_registry(extensions::protocols(extensions.clone(), &blocker))
+            .protocol_registry(extensions::protocols(extensions.clone(), ids.clone(), pages.clone(), &blocker))
             .preferences(features::preferences())
             .event_loop_waker(Box::new(ServoWaker(waker)))
             .build();
@@ -138,7 +146,6 @@ impl Engine for ServoEngine {
         let scheme = ColorScheme::new(&servo);
         compat::install(&scheme.content_manager());
         blocker::Blocker::install_script(&scheme.content_manager());
-        extensions::install_scripts(&extensions, &scheme.content_manager());
         // Development aid: LUMIWEB_USER_SCRIPT=file.js runs that script in every page
         // (with LUMIWEB_CONSOLE=1 its console output shows on stderr).
         if let Some(path) = std::env::var_os("LUMIWEB_USER_SCRIPT") {
@@ -149,9 +156,12 @@ impl Engine for ServoEngine {
                 Err(e) => eprintln!("lumiweb: LUMIWEB_USER_SCRIPT {}: {e}", PathBuf::from(&path).display()),
             }
         }
-        let delegate = Rc::new(Delegate::new(events, extensions, blocker));
+        let delegate = Rc::new(Delegate::new(events, ids, pages, extensions, blocker));
         delegate.logins.install(&scheme.content_manager());
-        Ok(Self { servo, delegate, scheme, views: Vec::new(), next_eval: 0 })
+        let mut engine =
+            Self { servo, delegate, scheme, views: Vec::new(), next_eval: 0, extensions: extension_api::State::default() };
+        engine.start_extensions();
+        Ok(engine)
     }
 
     fn spin(&mut self) {
@@ -163,12 +173,31 @@ impl Engine for ServoEngine {
             let (_, _, scale) = self.delegate.default_size();
             let id = self.insert(Some(webview), context, scale);
             self.delegate.events.push_text(lumi_engine_common::kind::VIEW_OPENED, id, url);
+            self.tab_created(id);
+        }
+        // Extensions' calls that need the tabs (extension_api.rs).
+        let hub = &self.delegate.host.hub;
+        hub.sweep();
+        for call in hub.take_calls() {
+            self.answer(call);
         }
     }
 
     fn set_color_scheme(&mut self, scheme: u32) {
         let views: Vec<WebView> = self.views.iter().flatten().filter_map(|v| v.webview.clone()).collect();
         self.scheme.set(scheme, views.into_iter());
+    }
+
+    fn set_page_fonts(&mut self, sans: &str, serif: &str, mono: &str, size: u32) {
+        // Servo reads these when it resolves a generic family or the initial font size,
+        // so pages loaded from now on use them.
+        let mut preferences = servo::prefs::get().clone();
+        preferences.fonts_sans_serif = sans.to_string();
+        preferences.fonts_default = sans.to_string();
+        preferences.fonts_serif = serif.to_string();
+        preferences.fonts_monospace = mono.to_string();
+        preferences.fonts_default_size = if size == 0 { 16 } else { size.clamp(8, 48) as u64 };
+        servo::prefs::set(preferences);
     }
 
     fn create_view(&mut self, width: u32, height: u32, scale: f32) -> Result<u32, String> {
@@ -187,11 +216,13 @@ impl Engine for ServoEngine {
                     self.delegate.unregister(webview.id());
                 }
                 // Dropping the last handle closes the WebView in Servo.
+                self.tab_destroyed(id);
             }
         }
     }
 
     fn load(&mut self, id: u32, url: &str) {
+        self.note_load(id, url);
         match url::Url::parse(url) {
             Ok(url) => match self.webview(id) {
                 Some(webview) => webview.load(url),
@@ -242,6 +273,7 @@ impl Engine for ServoEngine {
     fn set_visible(&mut self, id: u32, visible: bool) {
         if let Some(webview) = self.webview(id) {
             if visible {
+                self.tab_shown(id);
                 webview.show();
             } else {
                 webview.hide();
@@ -378,6 +410,30 @@ impl Engine for ServoEngine {
 
     fn limit_cookies(&mut self, site: &str, max_seconds: i64) -> u32 {
         sitedata::limit(&self.servo, site, max_seconds)
+    }
+
+    fn reload_extensions(&mut self) {
+        self.reload_extensions_now();
+    }
+
+    fn extension_buttons(&self, view: u32) -> String {
+        self.buttons(view)
+    }
+
+    fn extension_click(&mut self, uuid: &str, view: u32) {
+        self.button_clicked(uuid, view);
+    }
+
+    fn extension_options_url(&self, id: &str) -> String {
+        self.options_url(id)
+    }
+
+    fn extension_commands(&self) -> String {
+        self.commands()
+    }
+
+    fn extension_command(&mut self, uuid: &str, name: &str, view: u32) {
+        self.command(uuid, name, view);
     }
 
     fn fill_login(&mut self, view: u32, user: &str, password: &str) -> u32 {

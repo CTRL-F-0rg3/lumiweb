@@ -69,6 +69,11 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             key TEXT PRIMARY KEY,
             value INTEGER NOT NULL
         );
+        -- Browser-wide settings that are text: a search address, fonts (settings.rs).
+        CREATE TABLE IF NOT EXISTS text_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
 
         -- Session snapshots (sessions.rs). `digest` identifies the set of tabs.
         CREATE TABLE IF NOT EXISTS sessions (

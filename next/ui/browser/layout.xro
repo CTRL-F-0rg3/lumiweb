@@ -4,7 +4,7 @@
 // always agree.
 //
 //   ┌──────┬────────────────────────────────────────────┐
-//   │ ● ● ●│  ‹  ›  ⟳   [ address ............ ⛨ ▤ ✎ ]  │  toolbar
+//   │ ● ● ●│  ‹  ›  ⟳   [ address ........ ⛨ ▤ ✎ | ◆ 🧩 ]  │  toolbar
 //   │      ├────────────────────────────────────────────┤
 //   │ (ic) │                                            │
 //   │ (ic) │             web content                    │
@@ -18,7 +18,8 @@
 //
 // The three buttons at the end of the address bar: site settings (shield),
 // reader mode and notes. They are drawn as ui zones too; the layout only says
-// where they are, because the panels they open hang under them.
+// where they are, because the panels they open hang under them. After them come
+// the extensions' buttons and the puzzle (browser/extbar.xro), in `extensions`.
 
 use import gfx::geom;
 use import gfx::geom::Rect;
@@ -64,13 +65,16 @@ public struct Layout {
     public site_button : Rect,
     public reader_button : Rect,
     public notes_button : Rect,
+    // The extensions' buttons, one BAR_BUTTON slot each (empty without extensions).
+    public extensions : Rect,
 }
 
 const WINDOW_BUTTON : f32 = 10.0;
-const BAR_BUTTON : f32 = 24.0;
+public const BAR_BUTTON : f32 = 24.0;
 
 // `key`: the page's site has saved logins, so the address bar gets the key button.
-public fn compute(width : f32, height : f32, left : f32, key : bool) -> Layout {
+// `ext_slots`: buttons the extensions need at its end (extbar::slots).
+public fn compute(width : f32, height : f32, left : f32, key : bool, ext_slots : usize) -> Layout {
     let toolbar : Rect = geom::rect(left, 0.0, width - left, theme::TOOLBAR_HEIGHT);
     let content : Rect = geom::rect(
         left,
@@ -91,7 +95,9 @@ public fn compute(width : f32, height : f32, left : f32, key : bool) -> Layout {
         geom::max_f(width - theme::CONTENT_MARGIN - address_x, 40.0), theme::URLBAR_HEIGHT);
 
     let by : f32 = address.center_y() - BAR_BUTTON / 2.0;
-    let notes_button : Rect = geom::rect(address.right() - 4.0 - BAR_BUTTON, by, BAR_BUTTON, BAR_BUTTON);
+    let ext_w : f32 = if ext_slots == 0 { 0.0 } else { ext_slots as f32 * (BAR_BUTTON + 2.0) + 8.0 };
+    let extensions : Rect = geom::rect(address.right() - 2.0 - ext_w + 8.0, by, geom::max_f(ext_w - 8.0, 0.0), BAR_BUTTON);
+    let notes_button : Rect = geom::rect(address.right() - 4.0 - ext_w - BAR_BUTTON, by, BAR_BUTTON, BAR_BUTTON);
     let reader_button : Rect = notes_button.offset(-(BAR_BUTTON + 2.0), 0.0);
     let site_button : Rect = reader_button.offset(-(BAR_BUTTON + 2.0), 0.0);
     let login_button : Rect = site_button.offset(-(BAR_BUTTON + 2.0), 0.0);
@@ -115,6 +121,7 @@ public fn compute(width : f32, height : f32, left : f32, key : bool) -> Layout {
         site_button,
         reader_button,
         notes_button,
+        extensions,
     }
 }
 

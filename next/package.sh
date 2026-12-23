@@ -37,7 +37,7 @@ install -m755 "$NEXT/ui/build/lumiweb-portable" "$OUT/lumiweb-bin"
 install -m755 "$PKG/lumiweb.sh" "$OUT/lumiweb"
 install -m755 "$PKG/install.sh" "$PKG/uninstall.sh" "$OUT/"
 install -m644 "$PKG/lumiweb.desktop" "$PKG/README.txt" "$OUT/"
-install -m644 "$NEXT/../share/icons/hicolor/scalable/apps/lumiweb.svg" "$OUT/lumiweb.svg"
+install -m644 "$PKG/lumiweb.svg" "$OUT/"
 for so in lumigfx/liblumigfx lumicore/liblumicore lumimedia/liblumimedia \
           lumiupdate/liblumiupdate engine-servo/liblumi_engine_servo; do
     install -m755 "$NEXT/native/${so%%/*}/target/portable/release/${so#*/}.so" "$OUT/lib/"

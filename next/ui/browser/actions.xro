@@ -12,17 +12,21 @@
 // Arguments: usually a tab, group or row index, or an id; -1 means "the active
 // tab" where a tab is expected. Two small numbers travel as `pack(a, b)`.
 
+use crate::browser::addons;
 use crate::browser::cookies;
+use crate::browser::extbar;
 use crate::browser::downloads;
 use crate::browser::history;
 use crate::browser::menu;
 use crate::browser::notes;
 use crate::browser::passwords;
 use crate::browser::power;
+use crate::browser::prefs;
 use crate::browser::prompt;
 use crate::browser::reader;
 use crate::browser::screens;
 use crate::browser::sessions;
+use crate::browser::settings;
 use crate::browser::sidebar;
 use crate::browser::sites;
 use crate::browser::state::Browser;
@@ -77,6 +81,8 @@ public const DOWNLOAD_LINK : i32 = 56;      // the link the menu was opened on
 public const SLEEP_TAB : i32 = 57;          // arg: tab index, -1 = the active one is not allowed
 public const SLEEP_OTHERS : i32 = 58;
 public const LOW_POWER : i32 = 59;          // toggles low-power mode
+public const OPEN_SETTINGS : i32 = 34;      // the settings panel (browser/settings.xro)
+public const OPEN_ADDONS : i32 = 35;        // lumi://dodatki (browser/addons.xro)
 
 // --- internal ----------------------------------------------------------------------------
 public const ACTIVATE_TAB : i32 = 60;       // arg: tab index
@@ -151,6 +157,22 @@ public const PW_PRIMARY_REPEAT : i32 = 164;
 public const PW_RESET : i32 = 165;          // asks, then (prompt) deletes every login
 public const PW_OFFER_PREF : i32 = 166;     // arg: 0 off, 1 on
 public const PW_AUTOFILL_PREF : i32 = 167;  // arg: 0 off, 1 on
+// settings (browser/prefs.xro, browser/settings.xro)
+public const PREF_SET : i32 = 170;          // arg: pack(prefs::P_*, value)
+public const PREF_TEXT : i32 = 171;         // arg: prefs::T_*; asks for the text (prompt)
+public const SETTINGS_SECTION : i32 = 172;  // arg: settings::SEC_*, folds it open or shut
+public const PREF_RESET : i32 = 173;
+public const RESTORE_SET : i32 = 174;       // arg: 1 restore tabs at start, 0 start empty
+// Firefox extensions (browser/addons.xro, browser/extbar.xro)
+public const ADDON_INSTALL_ASK : i32 = 180; // arg: found row; shows its permissions
+public const ADDON_INSTALL : i32 = 181;     // arg: found row
+public const ADDON_CANCEL : i32 = 182;
+public const ADDON_PAGE : i32 = 183;        // arg: found row; its AMO page in a new tab
+public const ADDON_ENABLE : i32 = 184;      // arg: pack(installed row, 0 off / 1 on)
+public const ADDON_REMOVE : i32 = 185;      // arg: installed row (asks first)
+public const ADDON_OPTIONS : i32 = 186;     // arg: installed row
+public const EXT_CLICK : i32 = 187;         // arg: index of the extension's button
+public const EXT_MENU : i32 = 188;          // the puzzle: every extension
 
 public fn pack(a : i64, b : i64) -> i64 = a * 65536 + b;
 public fn high(x : i64) -> i64 = x / 65536;
@@ -181,7 +203,7 @@ public fn run(mut b : Browser, action : i32, arg : i64) -> unit {
         web::run_script(b.active_view(), "window.scrollTo({top: document.documentElement.scrollHeight, behavior: 'smooth'})");
     }
     // tabs
-    elif action == NEW_TAB { b.open_tab(""); }
+    elif action == NEW_TAB { let url : str = prefs::new_tab_url(b); b.open_tab(url); }
     elif action == ACTIVATE_TAB { if arg >= 0 { b.activate(arg as usize); } }
     elif action == CLOSE_TAB { let i : usize = tab_arg(b, arg) ?? return; b.close_tab(i); }
     elif action == NEXT_TAB { b.next_tab(1); }
@@ -225,6 +247,28 @@ public fn run(mut b : Browser, action : i32, arg : i64) -> unit {
     elif action == MAIN_MENU { menu::main(b); }
     elif action == CLOSE_OVERLAYS { b.close_overlays(); }
     elif action == UPDATE { update::click(b); }
+    // settings
+    elif action == OPEN_SETTINGS { settings::toggle(b); }
+    elif action == SETTINGS_SECTION { settings::toggle_section(b, arg); }
+    elif action == PREF_SET { prefs::set(b, high(arg), low(arg)); }
+    elif action == PREF_TEXT {
+        let t : i64 = arg;
+        let current : str = prefs::text(b, t);
+        prompt::open(b, prefs::text_title(t), prefs::text_hint(t), current, PREF_TEXT, t);
+    }
+    elif action == PREF_RESET { settings::reset_clicked(b); }
+    elif action == RESTORE_SET { sessions::set_restore(b, arg == 1); }
+    // extensions
+    elif action == OPEN_ADDONS { screens::open(b, tab::PAGE_ADDONS); }
+    elif action == ADDON_INSTALL_ASK { addons::ask_install(b, arg); }
+    elif action == ADDON_INSTALL { addons::install(b, arg); }
+    elif action == ADDON_CANCEL { addons::cancel(b); }
+    elif action == ADDON_PAGE { addons::open_page(b, arg); }
+    elif action == ADDON_ENABLE { addons::set_enabled(b, high(arg), low(arg) == 1); }
+    elif action == ADDON_REMOVE { addons::remove(b, arg); }
+    elif action == ADDON_OPTIONS { addons::options(b, arg); }
+    elif action == EXT_CLICK { extbar::click(b, arg); }
+    elif action == EXT_MENU { menu::extensions(b); }
     // LumiWeb's screens
     elif action == OPEN_HISTORY { screens::open(b, tab::PAGE_HISTORY); }
     elif action == OPEN_DOWNLOADS { screens::open(b, tab::PAGE_DOWNLOADS); }
@@ -347,6 +391,8 @@ public fn prompt_done(mut b : Browser, action : i32, arg : i64, text : str) -> u
         passwords::repeat_primary_done(b, text);
     } elif action == PW_RESET {
         passwords::reset_done(b, text);
+    } elif action == PREF_TEXT {
+        prefs::set_text(b, arg, text);
     }
 }
 
@@ -389,6 +435,8 @@ public fn name_of(action : i32) -> str {
     if action == GROUP_BY_DOMAIN { return "group-by-domain"; }
     if action == SIDEBAR_PIN { return "pin-sidebar"; }
     if action == MAIN_MENU { return "main-menu"; }
+    if action == OPEN_SETTINGS { return "settings"; }
+    if action == OPEN_ADDONS { return "addons"; }
     if action == OPEN_HISTORY { return "history"; }
     if action == OPEN_DOWNLOADS { return "downloads"; }
     if action == OPEN_SITES { return "site-settings"; }
@@ -437,6 +485,8 @@ public fn label(action : i32) -> str {
     if action == GROUP_BY_DOMAIN { return "Grupuj karty według stron"; }
     if action == SIDEBAR_PIN { return "Przypnij pasek kart"; }
     if action == MAIN_MENU { return "Menu"; }
+    if action == OPEN_SETTINGS { return "Ustawienia"; }
+    if action == OPEN_ADDONS { return "Dodatki"; }
     if action == OPEN_HISTORY { return "Historia"; }
     if action == OPEN_DOWNLOADS { return "Pobrane"; }
     if action == OPEN_SITES { return "Ustawienia stron"; }

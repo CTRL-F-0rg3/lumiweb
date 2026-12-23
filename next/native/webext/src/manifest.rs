@@ -29,6 +29,8 @@ pub struct Manifest {
     pub icons: BTreeMap<String, String>,
     pub options_ui: Option<Page>,
     pub options_page: Option<String>,
+    pub action: Option<Action>,
+    pub browser_action: Option<Action>,
 }
 
 #[derive(Deserialize, Default, Debug, Clone)]
@@ -42,6 +44,9 @@ pub struct ContentScript {
     pub css: Vec<String>,
     pub run_at: RunAt,
     pub all_frames: bool,
+    /// "MAIN": run as the page's own code, without the extension API
+    /// (default "ISOLATED": with it).
+    pub world: Option<String>,
 }
 
 #[derive(Deserialize, Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +74,35 @@ pub struct Background {
     pub scripts: Vec<String>,
     pub page: Option<String>,
     pub service_worker: Option<String>,
+    /// "module": the scripts (or the service worker) are ES modules.
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+}
+
+/// The toolbar button: `action` (Manifest V3) or `browser_action` (V2).
+#[derive(Deserialize, Default, Debug, Clone)]
+#[serde(default)]
+pub struct Action {
+    pub default_popup: Option<String>,
+    pub default_title: Option<String>,
+    /// A path, or {"16": path, "32": path…}.
+    pub default_icon: Option<Value>,
+}
+
+impl Action {
+    /// The icon closest to `size` px (at least that big if there is one).
+    pub fn icon(&self, size: u32) -> Option<String> {
+        match self.default_icon.as_ref()? {
+            Value::String(path) => Some(path.clone()),
+            Value::Object(map) => {
+                let mut sizes: Vec<(u32, &str)> =
+                    map.iter().filter_map(|(k, v)| Some((k.parse().ok()?, v.as_str()?))).collect();
+                sizes.sort();
+                sizes.iter().find(|(s, _)| *s >= size).or(sizes.last()).map(|(_, p)| p.to_string())
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize, Default, Debug)]
@@ -123,6 +157,18 @@ impl Manifest {
     /// Whether the extension asked for an API permission such as "storage".
     pub fn has_permission(&self, name: &str) -> bool {
         self.permissions.iter().any(|p| p.as_str() == Some(name))
+    }
+
+    /// The toolbar button, if the extension has one (V3 `action` or V2 `browser_action`).
+    pub fn button(&self) -> Option<&Action> {
+        self.action.as_ref().or(self.browser_action.as_ref())
+    }
+
+    /// The icon closest to `size` px from `icons`.
+    pub fn icon(&self, size: u32) -> Option<&str> {
+        let mut sizes: Vec<(u32, &str)> = self.icons.iter().filter_map(|(k, v)| Some((k.parse().ok()?, v.as_str()))).collect();
+        sizes.sort();
+        sizes.iter().find(|(s, _)| *s >= size).or(sizes.last()).map(|(_, p)| *p)
     }
 
     /// The options page, if any (path inside the extension).

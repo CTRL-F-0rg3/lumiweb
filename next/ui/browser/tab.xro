@@ -21,7 +21,8 @@ public const PAGE_SHORTCUTS : i32 = 5;
 public const PAGE_SESSIONS : i32 = 6;
 public const PAGE_COOKIES : i32 = 7;
 public const PAGE_PASSWORDS : i32 = 8;
-public const PAGE_LAST : i32 = 8;        // the highest PAGE_*
+public const PAGE_ADDONS : i32 = 9;
+public const PAGE_LAST : i32 = 9;        // the highest PAGE_*
 
 public struct Tab {
     // Stable identity (indices change when tabs move); never 0.

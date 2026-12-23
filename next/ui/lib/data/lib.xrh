@@ -72,6 +72,8 @@ public extern fn ldb_downloads_list() -> u32;
 // Browser-wide settings.
 public extern fn ldb_setting_get(key : str, key_len : usize, default : i64) -> i64;
 public extern fn ldb_setting_set(key : str, key_len : usize, value : i64) -> unit;
+public extern fn ldb_setting_text_get(key : str, key_len : usize, default : str, default_len : usize) -> str;   // valid until the next string
+public extern fn ldb_setting_text_set(key : str, key_len : usize, value : str, value_len : usize) -> unit;
 
 // Session snapshots: begin, a tab/group call each, end (-> id, 0 = not stored).
 public extern fn ldb_session_begin(label : str, label_len : usize, auto : u32) -> unit;
@@ -109,3 +111,19 @@ public extern fn ldb_pw_list(query : str, query_len : usize) -> u32;
 public extern fn ldb_pw_password(id : i64) -> str;
 public extern fn ldb_pw_generate(len : u32) -> str;
 public extern fn ldb_pw_reset() -> unit;
+
+// Firefox extensions from addons.mozilla.org (see native/lumicore/src/addons.rs).
+// Searching and installing run in the background: watch ldb_addons_changes.
+public extern fn ldb_addons_search(query : str, query_len : usize, language : str, language_len : usize) -> unit;  // "" = recommended
+// Columns: 0 guid, 1 slug, 2 name, 3 summary, 4 daily users, 5 rating (0–5), 6 version,
+// 7 size in bytes, 8 permissions (one per line), 9 recommended (0/1), 10 installed (0/1).
+public extern fn ldb_addons_results() -> u32;
+public extern fn ldb_addons_changes() -> u32;              // grows on every news
+public extern fn ldb_addons_status() -> u32;               // 0 idle, 1 searching, 2 installing, 3 installed, 4 failed
+public extern fn ldb_addons_message() -> str;
+public extern fn ldb_addon_install(guid : str, guid_len : usize) -> unit;
+// Columns: 0 folder, 1 id, 2 name, 3 version, 4 description, 5 enabled (0/1), 6 icon file,
+// 7 options page, 8 AMO slug.
+public extern fn ldb_addons_installed() -> u32;
+public extern fn ldb_addon_set_enabled(folder : str, folder_len : usize, enabled : u32) -> unit;
+public extern fn ldb_addon_remove(folder : str, folder_len : usize) -> unit;

@@ -12,6 +12,8 @@ use import gfx::texture::Texture;
 use import gfx::window;
 use crate::browser::actions;
 use crate::browser::backdrop;
+use crate::browser::extbar;
+use crate::browser::layout;
 use crate::browser::icons;
 use crate::browser::keys;
 use crate::browser::layout::Hit;
@@ -22,6 +24,7 @@ use crate::browser::passwords;
 use crate::browser::prompt;
 use crate::browser::reader;
 use crate::browser::screens;
+use crate::browser::settings;
 use crate::browser::sidebar;
 use crate::browser::sites;
 use crate::browser::state::Browser;
@@ -59,6 +62,8 @@ public fn frame(mut b : Browser) -> unit {
     let panel_x : f32 = geom::min_f(lay.site_button.x, lay.width - theme::PANEL_WIDTH - 48.0);
     sites::draw_panel(b, geom::rect(panel_x, lay.site_button.y, lay.site_button.w, lay.site_button.h), lay.height);
     notes::draw_panel(b, lay.notes_button, lay.width, lay.height);
+    extbar::draw_popup(b);
+    settings::draw(b, theme::TOOLBAR_HEIGHT, lay.width, lay.height);
     keys::draw_trail(b);
     toast(b, lay);
     menu::draw(b, lay.width, lay.height);
@@ -89,6 +94,7 @@ fn toolbar(mut b : Browser, lay : Layout) -> unit {
     if t.is_web() and t.url.len() > 0 {
         page_buttons(b, lay, t);
     }
+    extbar::draw(b, lay.extensions, layout::BAR_BUTTON);
 }
 
 fn hover_button(mut b : Browser, r : Rect, hot : bool) -> unit {

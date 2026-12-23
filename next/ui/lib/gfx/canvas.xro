@@ -217,6 +217,16 @@ impl Canvas {
         self.fonts.len() - 1
     }
 
+    // Replaces font `index` (a font setting changed); the old one is released.
+    public fn set_font(mut self, index : usize, own font : Font) -> unit {
+        if index >= self.fonts.len() {
+            return;
+        }
+        self.flush();
+        self.fonts[index].release();
+        self.fonts[index] = font;
+    }
+
     // Draws one line of text with its baseline at `y`. Returns the x where it ends.
     public fn text(mut self, font : usize, value : str, x : f32, y : f32, size : f32, c : Color) -> f32 {
         let scale : f32 = self.scale;

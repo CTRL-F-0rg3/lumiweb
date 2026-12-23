@@ -56,176 +56,66 @@ Odbiorca rozpakowuje ją i uruchamia `./install.sh`, a instrukcję ma w `README.
   biblioteki. Profilu, historii ani haseł do paczki nie bierze.
 - Odbiorca potrzebuje glibc 2.44 lub nowszej (aktualny Arch i pochodne). `install.sh` to
   sprawdza i proponuje doinstalowanie mpv, gstreamera, czcionek i sterowników przez pacman.
+- Ikona to `packaging/lumiweb.svg` („Orbita”, w kolorach motywu). Okno ma app_id `lumiweb`,
+  więc pasek zadań bierze ikonę z wpisu `lumiweb.desktop`.
 - Instalacja trafia do `~/.local/share/lumiweb/app` (bez sudo). Odinstalowanie:
   `uninstall.sh`, a z `--purge` także z profilem.
 
+### Ustawienia i wygląd
+
+Panel ustawień wysuwa się z prawej (menu → Ustawienia, `Ctrl+,`; `ui/browser/settings.xro`,
+wartości w `prefs.xro`): tło i akcent (gotowe albo własne kolory), gwiazdki, skala
+interfejsu, kształt kart, wyszukiwarka, strona nowej karty, powiększenie i schemat kolorów
+stron, rozmiar tekstu i czcionki (interfejsu i stron), hasła, wydajność, dodatki.
+Kolory motywu czyta się w czasie działania z rejestrów lumigfx (`gfx/palette.xro`).
+
 ### Wtyczki Firefoksa
+
+Sklep jest w przeglądarce: `lumi://dodatki` (menu → Dodatki). Pokazuje polecane dodatki
+z addons.mozilla.org, wyszukuje, przed instalacją wypisuje uprawnienia, a zainstalowane
+można wyłączyć, otworzyć ich ustawienia albo usunąć. Przyciski wtyczek są na końcu paska
+adresu (trzy pierwsze, reszta pod puzzlem); kliknięcie otwiera okienko wtyczki albo
+wywołuje `action.onClicked`. Z terminala nadal działa:
 
 ```
 ./extensions.sh install ublock-origin-lite        # nazwa z addons.mozilla.org, link albo plik .xpi
 ./extensions.sh list | disable | enable | remove
 ```
 
-Wtyczki ładują się przy starcie z `~/.local/share/lumiweb/next-profile/extensions`.
-Co już działa (`native/webext` + `native/engine-servo/src/extensions.rs`):
-- `content_scripts` z JS i CSS, `matches`/`exclude_matches`/globy, `run_at`, `all_frames`,
-- API w skryptach treści i na stronach wtyczki: `runtime` (id, getURL, getManifest),
-  `i18n` (`_locales`, `__MSG_…__`), `storage.local/sync/session` z `onChanged`, wersja
-  `chrome.*` z callbackami,
-- `moz-extension://` (pliki wtyczki),
-- `declarativeNetRequest`: statyczne zestawy reguł (block, allow, allowAllRequests,
-  upgradeScheme, redirect). Na tym działa blokowanie w uBlock Origin Lite.
+Wtyczki leżą w `~/.local/share/lumiweb/next-profile/extensions` (albo `LUMIWEB_EXTENSIONS`),
+po jednym folderze; plik `disabled` w folderze ją wyłącza. Warstwy:
+- `native/lumicore/src/addons.rs`: wyszukiwanie w AMO, pobieranie (sprawdza SHA-256 z AMO),
+  bezpieczne rozpakowanie, lista, włącz/wyłącz/usuń,
+- `native/webext`: manifest, skrypty treści, `content_api.js` (API `browser.*`/`chrome.*`),
+  `hub.rs` (wiadomości, porty, zdarzenia między tłem, okienkami i skryptami treści),
+- `native/engine-servo/src/extensions.rs`: protokół `moz-extension://` (asynchroniczny),
+  skrypty treści jako skrypty użytkownika Servo; `extension_api.rs`: wywołania, które
+  potrzebują kart (`tabs`, `scripting`, `action`, `notifications`, `openOptionsPage`),
+  strony tła w ukrytych widokach, zdarzenia kart,
+- `ui/browser/addons.xro` (ekran), `ui/browser/extbar.xro` (przyciski i okienka).
 
-Czego jeszcze nie ma: skryptów w tle (`background`), więc też `runtime.sendMessage`,
-`tabs`, `scripting`, przycisków wtyczek i ich okienek, `webRequest`, dynamicznych reguł DNR.
-Dlatego uBOL blokuje zapytania, ale nie ukrywa elementów stron (to robi z tła).
+Co działa: `content_scripts` (JS, CSS, dopasowania, `run_at`, `all_frames`), tło
+(`background.scripts`/`page`/`service_worker` jako strona, `importScripts`),
+`runtime` (sendMessage, onMessage, connect, porty, onInstalled/onStartup, getURL,
+openOptionsPage), `tabs` (query, get, create, update, remove, reload, sendMessage,
+executeScript, insertCSS i zdarzenia), `scripting`, `action`/`browserAction` (odznaka,
+tytuł, ikona, okienko), `storage`, `i18n`, `alarms`, `notifications` (jako komunikat),
+`declarativeNetRequest` (reguły statyczne, dynamiczne zapisywane w profilu, sesyjne;
+`native/webext/src/rules.rs`), `management`, `permissions.contains`, `commands` (skróty
+z manifestu obsługuje `ui/browser/keys.xro` → `extbar.xro`), `webNavigation.getFrame(s)`.
+Skrypty treści z `world: "MAIN"` działają w świecie strony, pozostałe dostają własne
+`browser`/`chrome`/`globalThis` (zmienne globalne strony nadal są wspólne). Ramki wtyczek
+osadzone w stronach (np. lista podpowiedzi Proton Pass) dostają w `sender` kartę i ramkę.
+Strony wtyczek (tło, okienka) mogą pobierać `fetch`em adresy z `host_permissions` bez CORS,
+jak w Firefoksie: łatka `native/patches/servo-net` (`allows_fetch_without_cors`).
 
-## Warstwy
+Sprawdzone: Dark Reader (instalacja ze sklepu, okienko, ściemnianie stron), AdBlocker for
+YouTube (instaluje 37 dynamicznych reguł blokujących reklamy filmów), Proton Pass (instalacja,
+okienko logowania; samo logowanie i wypełnianie trzeba sprawdzić własnym kontem).
 
-```
-ui/browser/          xore   przeglądarka: karty, pasek adresu, skróty, rysowanie
-ui/lib/gfx/          xore   biblioteka graficzna: Canvas, tekst, kolory, animacje
-ui/lib/lumigfx/      xore   surowe wiązania do native/lumigfx (lib.xrh)
-ui/lib/engine/       xore   surowe wiązania do silnika (lib.xrh)
-ui/lib/media/        xore   surowe wiązania do native/lumimedia (lib.xrh)
-ui/lib/updater/      xore   surowe wiązania do native/lumiupdate (lib.xrh)
-ui/lib/data/         xore   surowe wiązania do native/lumicore (lib.xrh)
-native/lumigfx/      Rust   okno + wejście (winit), GPU (wgpu), czcionki, obrazy
-native/lumimedia/    Rust   odtwarzacze filmów: libmpv renderuje klatki do pamięci
-native/lumiupdate/   Rust   uruchamia update.sh w tle i czyta jego postęp
-native/lumicore/     Rust   dane przeglądarki w SQLite: historia (FTS5), ustawienia stron,
-                            notatki, pobieranie (wątki, wznawianie, limit, SHA-256)
-native/sitepolicy/   Rust   ustawienia stron w pamięci, wspólne dla silnika i łatek Servo
-native/webext/       Rust   wtyczki Firefoksa niezależnie od silnika (manifest, DNR, storage…)
-native/engine-api/   C      lumi_engine.h: kontrakt UI <-> silnik
-native/engine-common Rust   wspólna część backendów (trait Engine + eksport lw_*)
-native/engine-servo  Rust   backend Servo
-native/patches/      Rust   nasze łatki na crate'y Servo (opis w README.md tam)
-native/engine-stub   Rust   backend-atrapa do pracy nad UI
-native/engine-gecko         plan backendu Gecko (README)
-```
-
-Zależności idą tylko w dół. UI nie wie, który silnik działa: zna tylko `lumi_engine.h`.
-`build.sh` decyduje, z którą biblioteką `.so` program się zlinkuje.
-
-### Dlaczego tak
-
-- **xore 0.1 nie ma domknięć, wskaźników na funkcje ani zmiennych globalnych.**
-  Dlatego biblioteki natywne nigdy nie wołają xore. Zdarzenia (okna i silnika) czekają
-  w kolejkach, a pętla główna w `ui/browser/app.xro` sama je odbiera.
-- **Granica xore ↔ natywne przepuszcza tylko proste typy:** `i32/u32/i64/u64/f32/f64`,
-  adresy jako `usize` i uchwyty `u32` (0 = brak). Napisy wchodzą jako `(tekst, długość)`,
-  a wychodzą jako wskaźnik ważny do następnego wywołania, więc xore od razu je kopiuje
-  (`f"{...}"`).
-  Typy 8/16-bitowe są zabronione, bo xore nie rozszerza znaku (`-1 as i16` dochodzi jako 65535).
-- **Strona trafia na ekran jako tekstura.** Silnik renderuje poza ekranem, UI wgrywa klatkę
-  do wgpu i rysuje ją jak obrazek, z zaokrąglonymi rogami i cieniem. Kopia przez pamięć to
-  prosta i pewna pierwsza wersja. Docelowo powierzchnia GPU będzie współdzielona przez dmabuf.
-
-## Co już działa
-
-- okno bez ramki z przyciskami macOS, przeciąganiem i zmianą rozmiaru od krawędzi,
-- karty po lewej, same ikony: favicon albo litera domeny, spinner ładowania, podpowiedź z tytułem,
-  zamykanie (badge, środkowy przycisk, Ctrl+W),
-- pasek adresu: edycja UTF-8, zaznaczanie, Enter, Esc; adres albo wyszukiwanie (DuckDuckGo),
-- wstecz, dalej, odśwież/stop, pasek postępu, link pod kursorem,
-- mysz, kółko (przewijanie) i klawiatura przekazywane do strony, kursory strony,
-- skróty klawiszowe i gesty myszy, do zmiany w plikach (niżej),
-- zaokrąglone rogi okna (przezroczyste okno; po maksymalizacji rogi są proste),
-- wygląd jak motyw „Ash” z Firefoksa (ciemny): szary gradient przez całe okno
-  (`theme::frame_stops`, rysowany przez `Canvas.gradient`), przezroczysty pasek kart i
-  ciemniejszy pasek narzędzi na nim; nad gradientem i na ekranach LumiWeb delikatne gwiazdy
-  (`browser/backdrop.xro`, stałe miejsca, nie skaczą przy zmianie rozmiaru okna); karty
-  w okrągłych tarczach z obwódką (aktywna: niebieska); wszystkie kolory są w `ui/browser/theme.xro`,
-- ciemny motyw stron (`lw_engine_set_color_scheme`, w UI `theme::PAGE_SCHEME`):
-  - strony z własnym ciemnym motywem dostają `prefers-color-scheme: dark`,
-  - jasne strony bez niego są odwracane filtrem CSS (zdjęcia i wideo odwracane z powrotem);
-    kod jest w `native/engine-servo/src/scheme.rs`,
-- `LUMIWEB_CAPTURE=plik.png [LUMIWEB_CAPTURE_AFTER=s]` zapisuje klatkę okna i kończy program (do testów),
-- `LUMIWEB_RUN=reader,site-panel [LUMIWEB_RUN_AFTER=s]` wykonuje polecenia, jedno na sekundę,
-  jakby wybrał je użytkownik: nazwy jak w `skroty.conf` albo `numer:argument` dla poleceń
-  wewnętrznych z `actions.xro` (np. `142:5` rozwija 6. stronę na ekranie ciasteczek). Razem
-  z `LUMIWEB_CAPTURE` pozwala sprawdzić panele i ekrany bez klikania,
-- `LUMIWEB_CONSOLE=1` wypisuje konsolę JS stron na stderr (do debugowania stron; zgłoszenia
-  logowań menedżera haseł nigdy tam nie trafiają),
-- `LUMIWEB_PERF=1` co sekundę wypisuje, ile klatek narysowało okno i ile dała strona, ile
-  trwało rysowanie i pobranie klatki strony oraz najdłuższy obrót pętli (opóźnienie wejścia);
-  na starcie też, która karta graficzna renderuje strony i ile Hz ma ekran,
-- płynność: okno pokazuje klatki bez czekania na vsync (Mailbox, 1 klatka w kolejce) i rysuje
-  najwyżej raz na odświeżenie ekranu (bez kręcenia pętli); klatka strony jest renderowana od
-  razu po `FRAME_READY`, a czytana z GPU dopiero przed rysowaniem okna, do jednego bufora
-  (`engine-servo/src/readback.rs`); kółko myszy przewija płynnie jak w Firefoksie
-  (`browser/smooth.xro`, ok. 150 ms), touchpad bez zmian,
-- `LUMIWEB_PROFILE=katalog` używa innego profilu niż `~/.local/share/lumiweb/next-profile`
-  (testy, które coś zapisują, np. hasła),
-- Servo z GStreamerem (`<video>`/`<audio>`), WebCrypto, WebGL i brotli (`engine-servo/Cargo.toml`),
-- uzupełnienia silnika Servo (`native/engine-servo/src/`):
-  - `features.rs`: włączone API, które Servo ma, ale trzyma wyłączone jako „eksperymentalne”
-    (IntersectionObserver, IndexedDB, Web Animations, FontFace, CSS `aspect-ratio`,
-    container queries…). Bez IntersectionObservera YouTube nie rysował list filmów,
-  - `compat.js`: brakujące standardowe API napisane w JS na bazie tego, co Servo ma
-    (`requestIdleCallback`, `scheduler.postTask`, `checkVisibility`, `navigator.locks`…),
-  - `interventions.js`: poprawki dla konkretnych stron, jak „webcompat interventions”
-    w Firefoksie (YouTube: wyniki wyszukiwania czekały na reklamy, które nie ruszą),
-  - `LUMIWEB_USER_SCRIPT=plik.js` wstrzykuje własny skrypt do każdej strony; razem
-    z `LUMIWEB_CONSOLE=1` służy do szukania, czego stronie brakuje,
-- filmy z YouTube (`ui/browser/video.xro`): Servo nie ma Media Source Extensions, więc film
-  odtwarza lumimedia (libmpv + yt-dlp), a LumiWeb rysuje go w miejscu odtwarzacza strony:
-  - skrypt (`PROBE`) kilka razy na sekundę pyta stronę, gdzie jest odtwarzacz, i ukrywa
-    elementy YouTube, które nie mogą działać,
-  - własne kontrolki w stylu YouTube: odtwórz/pauza, oś czasu (przeciąganie), głośność,
-    wyciszenie, czas; klawisze spacja/k, j/l, ←/→, m (gdy nie piszesz w polu strony),
-  - wymaga `yt-dlp` (`sudo pacman -S yt-dlp`); obraz maks. 720p, bo renderer libmpv
-    do pamięci jest programowy,
-  - nowa strona: dopisz jej adresy w `video_id` i jej odtwarzacz w `PROBE`.
-
-## Funkcje (etap 1: codzienne)
-
-Wszystko rysowane w xore, bez stron HTML. Każde polecenie ma numer w
-`ui/browser/actions.xro` i jedną funkcję `actions::run`, więc przycisk, menu, skrót i gest
-robią dokładnie to samo. Klikalne elementy rejestrują się podczas rysowania jako strefy
-(`ui/browser/ui.xro`), więc nie ma osobnej geometrii do pilnowania.
-
-- **Drzewo kart i grupy** (`tree.xro`, `sidebar.xro`): karta otwarta z innej (link w nowej
-  karcie, okienko strony, „Powiel kartę”) jest jej dzieckiem. Gałęzie można zwijać i zamykać
-  w całości. Grupy mają nazwę i kolor; „Grupuj karty według stron” łączy karty tej samej
-  domeny. Pasek kart rozwija się po chwili trzymania na nim myszy, a przypięty (szpilka,
-  Ctrl+B) zostaje szeroki i odsuwa stronę. Prawy przycisk na karcie lub grupie otwiera menu.
-- **Bloker reklam i śledzenia** (`native/engine-servo/src/blocker.rs`, `native/webext/src/dnr/abp.rs`):
-  listy EasyList, EasyPrivacy i polskie filtry (`<profil>/filters/lists.txt`, odświeżane co
-  4 dni). Blokuje żądania (ok. 7 µs na żądanie przy 114 tys. reguł) i ukrywa elementy (CSS).
-  Liczba zablokowanych żądań jest na tarczy w pasku adresu. `LUMIWEB_NO_BLOCKER=1` go wyłącza.
-- **Uprawnienia dla domen** (tarcza w pasku adresu, ekran `lumi://strony`): JavaScript, bloker,
-  kamera, mikrofon, lokalizacja, powiadomienia, odczyt obrazu canvas, schowek dla skryptów,
-  WebRTC (domyślnie zablokowany, bo zdradza IP). Ustawienie dla domeny obejmuje subdomeny.
-  Pytania stron pokazuje pasek nad stroną (Zezwól / Tylko teraz / Blokuj). Część wymaga
-  łatek w Servo (`native/patches/README.md`).
-- **Historia z wyszukiwaniem** (Ctrl+H, `lumi://historia`): szuka w tytułach, adresach i treści
-  stron (pełny tekst, bez polskich znaków też: „zolw” znajdzie „żółw”), filtry czasu
-  i domen, `site:domena` w polu wyszukiwania, usuwanie wpisu lub całej domeny.
-- **Pobieranie** (Ctrl+J, `lumi://pobrane`): linki do plików pobierają się same, inne z menu
-  strony. Wstrzymywanie, wznawianie (także po zamknięciu przeglądarki), limit prędkości,
-  suma SHA-256 i jej sprawdzanie. Postęp widać na kafelku w pasku kart.
-- **Tryb czytelnika** (F9, przycisk w pasku adresu): tekst artykułu wyciągnięty na miejscu,
-  bez sieci, eksport do Markdown, HTML lub tekstu w folderze pobranych.
-- **Notatki** (przycisk w pasku adresu, `lumi://notatki`): przypięte do adresu albo do
-  elementu strony (wybierany kliknięciem, zapamiętany jako selektor CSS). Element z notatką
-  jest na stronie podkreślony.
-- **Skróty i gesty** (`keys.xro`, lista: `lumi://skroty`). Gest: prawy przycisk na stronie
-  i kreski (domyślnie ← wstecz, → dalej, ↑↓ odśwież, ↓→ zamknij kartę, ↓↑ nowa karta).
-  Prawy klik bez ruchu otwiera menu strony, Shift + prawy klik idzie do strony.
-  Własne ustawienia, jedno na linię:
-
-  ```
-  ~/.config/lumiweb/skroty.conf    ctrl+shift+t = reopen-tab
-                                   ctrl+w = none            # usuwa skrót
-  ~/.config/lumiweb/gesty.conf     DR = close-tab           # L R U D
-  ```
-
-  Nazwy poleceń są w `actions::name_of`.
-
-Dane są w `~/.local/share/lumiweb/next-profile/lumiweb.db` (SQLite).
-
+Czego jeszcze nie ma: zdarzeń `webRequest` (blokowanie z tła, więc pełny uBlock Origin nie
+blokuje; uBOL tak), `contextMenus`, `scripting.executeScript` z `frameIds` (działa tylko
+w głównej ramce), `tabs.captureVisibleTab`. Ikony SVG przycisków rysują się jako litera.
 ## Funkcje (etap 2)
 
 - **Sesje z wersjami** (`sessions.xro`, `lumi://sesje`, `native/lumicore/src/sessions.rs`):
@@ -282,14 +172,14 @@ Dane są w `~/.local/share/lumiweb/next-profile/lumiweb.db` (SQLite).
 Kolejność do uzgodnienia:
 
 - **Wygląd interfejsu.** Obecny układ jest tymczasowy (`ui/browser/layout.xro`). Szczegóły do ustalenia.
-- **Wtyczki Firefoksa, dalsze etapy** (podstawy działają, patrz wyżej):
-  - skrypty w tle: ukryty WebView na `moz-extension://…/` z wygenerowaną stroną tła,
-  - komunikacja `runtime.sendMessage`/`connect` między skryptami treści a tłem
-    (kanał: `__lumiweb/api` w protokole wtyczek, odpowiedzi przez `evaluate_javascript`),
-  - `tabs`, `scripting` (uBOL: filtry kosmetyczne), dynamiczne reguły DNR,
-  - przyciski wtyczek w interfejsie i ich okienka; strona z listą wtyczek zamiast skryptu,
-  - osobny „świat” dla skryptów treści (dziś dzielą zmienne globalne ze stroną),
+- **Wtyczki Firefoksa, dalsze etapy** (patrz wyżej):
+  - `webRequest` (blokowanie i zmiana zapytań z tła; potrzebuje oczekiwania w `load_web_resource`),
+  - `contextMenus` w menu strony, `executeScript` w ramkach (`frameIds`), `captureVisibleTab`,
+  - pełny osobny „świat” dla skryptów treści (dziś mają własne `browser`/`globalThis`,
+    ale zmienne globalne dzielą ze stroną),
+  - ikony SVG przycisków (lumigfx czyta tylko obrazy rastrowe),
   - lista sufiksów publicznych (Public Suffix List) dla reguł first/third-party.
+- **Ustawienia:** pasek kart po prawej stronie (wymaga przesunięcia rysowania i stref).
 - **Aktualizacje:** podpis lub tag wydania zamiast „najnowszy commit na main”; okienko
   z postępem i dziennikiem zamiast samej podpowiedzi.
 - **Dane ze starej wersji:** historia, zakładki, kalendarz i todo są w `../src/rust/core`.
@@ -307,8 +197,8 @@ Kolejność do uzgodnienia:
 - **Film nad stroną** nadąża za przewijaniem z opóźnieniem ok. 0,1 s (pozycję podaje skrypt).
   Lepiej: wbudować to w silnik (pozycja elementu przy każdej klatce).
 - **Wymuszony ciemny motyw** to odwracanie kolorów filtrem CSS, więc mocno nasycone kolory
-  w grafikach mogą się lekko przesunąć. Lepszy sposób (jak Dark Reader „dynamic”) przyjdzie
-  razem z obsługą wtyczek.
+  w grafikach mogą się lekko przesunąć. Dokładniejszy sposób daje Dark Reader,
+  który instaluje się z `lumi://dodatki`.
 - **`stop()` w Servo:** WebView w Servo 0.9 nie ma jeszcze API do zatrzymania ładowania.
 
 ## Obejścia błędów Servo 0.9

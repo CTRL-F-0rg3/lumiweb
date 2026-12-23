@@ -10,6 +10,7 @@ use import gfx::window::Event;
 use crate::browser::actions;
 use crate::browser::address;
 use crate::browser::downloads;
+use crate::browser::extbar;
 use crate::browser::history;
 use crate::browser::keys;
 use crate::browser::layout::Hit;
@@ -21,10 +22,12 @@ use crate::browser::power;
 use crate::browser::prompt;
 use crate::browser::reader;
 use crate::browser::screens;
+use crate::browser::settings;
 use crate::browser::sidebar;
 use crate::browser::sites;
 use crate::browser::smooth;
 use crate::browser::state::Browser;
+use crate::browser::strings;
 use crate::browser::tab::Tab;
 use crate::browser::text_field;
 use crate::browser::ui;
@@ -112,6 +115,9 @@ fn mouse_move(mut b : Browser, e : Event) -> unit {
         b.window.set_cursor(cursor_for(b, hit));
         b.dirty = true;
     }
+    if extbar::mouse_move(b, e.x, e.y) {
+        return;
+    }
     if b.keys.tracking {
         keys::gesture_move(b, e.x, e.y);
         return;
@@ -193,12 +199,24 @@ fn mouse_down(mut b : Browser, e : Event) -> unit {
         }
         return;
     }
+    // An extension's popup takes clicks on it; one anywhere else closes it (not
+    // one on its button, which toggles it).
+    if extbar::mouse_button(b, e.button, true, e.x, e.y) {
+        return;
+    }
+    if b.extbar.popup_view != 0 and action != actions::EXT_CLICK {
+        extbar::close_popup(b);
+    }
     // Popover panels close on a click outside them (not on the button that toggles them).
     if b.sites.panel_open and not b.sites.panel_rect.contains(e.x, e.y) and action != actions::SITE_PANEL {
         b.sites.panel_open = false;
     }
     if b.notes.panel_open and not b.notes.panel_rect.contains(e.x, e.y) and action != actions::NOTES_PANEL {
         b.notes.panel_open = false;
+    }
+    // The settings panel too, unless a click inside it opened a dialog.
+    if b.settings.open and not b.settings.rect.contains(e.x, e.y) and action != actions::OPEN_SETTINGS {
+        settings::close(b);
     }
     if hit != Hit::Address and b.address.focused {
         b.address.blur();
@@ -288,6 +306,10 @@ fn mouse_up(mut b : Browser, e : Event) -> unit {
         keys::gesture_end(b);
         return;
     }
+    if extbar::mouse_button(b, e.button, false, e.x, e.y) {
+        b.pressed_on_page = false;
+        return;
+    }
     if video::mouse_up(b, e.x, e.y) {
         // the film had this press
     } elif b.pressed_on_page or b.mouse_on_page() {
@@ -306,6 +328,9 @@ fn wheel(mut b : Browser, e : Event) -> unit {
     if b.prompt.open or b.menu.open {
         return;
     }
+    if extbar::wheel(b, e.dx, e.dy, e.x, e.y) {
+        return;
+    }
     // Mouse wheels scroll smoothly (browser/smooth.xro), touchpads directly.
     let lines : bool = e.wheel_in_lines();
     match ui::find_action(b, e.x, e.y, actions::SIDEBAR_SCROLL) {
@@ -317,7 +342,8 @@ fn wheel(mut b : Browser, e : Event) -> unit {
     }
     match ui::find_action(b, e.x, e.y, actions::SCREEN_SCROLL) {
         some(z) => {
-            let target : i32 = if b.zones[z].arg == 1 { smooth::TARGET_READER } else { smooth::TARGET_SCREEN };
+            let which : i64 = b.zones[z].arg;
+            let target : i32 = if which == 1 { smooth::TARGET_READER } elif which == 2 { smooth::TARGET_SETTINGS } else { smooth::TARGET_SCREEN };
             smooth::wheel(b, target, 0.0, e.dy, lines, 0.0, 0.0);
             return;
         }
@@ -342,8 +368,12 @@ fn key(mut b : Browser, e : Event) -> unit {
         return;
     }
     if down and e.key == window::KEY_ESCAPE {
-        if b.menu.open or b.sites.panel_open or b.notes.panel_open {
+        if b.menu.open or b.sites.panel_open or b.notes.panel_open or b.extbar.popup_view != 0 {
             b.close_overlays();
+            return;
+        }
+        if b.settings.open {
+            settings::close(b);
             return;
         }
         if b.notes.picking {
@@ -354,6 +384,10 @@ fn key(mut b : Browser, e : Event) -> unit {
     }
     if down and keys::shortcut(b, e) {
         b.dirty = true;
+        return;
+    }
+    if extbar::has_keyboard(b) {
+        web::key(b.extbar.popup_view, e.key, e.codepoint, e.mods, down);
         return;
     }
     if b.address.focused {
@@ -409,6 +443,8 @@ fn scroll_key(k : i32, page : f32) -> f32 {
 fn text(mut b : Browser, e : Event) -> unit {
     if b.prompt.open {
         prompt::handle(b, e);
+    } elif extbar::has_keyboard(b) {
+        web::text(b.extbar.popup_view, e.text);
     } elif b.address.focused {
         b.address.handle(e);
         b.dirty = true;
@@ -432,6 +468,25 @@ public fn web_event(mut b : Browser, e : WebEvent) -> unit {
     }
     if kind == web::DOWNLOAD_REQUESTED {
         downloads::start(b, e.text);
+        return;
+    }
+    // Extensions: their popup's view, their buttons, their notifications.
+    if extbar::on_event(b, e) {
+        return;
+    }
+    if kind == web::EXTENSIONS_CHANGED {
+        extbar::invalidate(b);
+        return;
+    }
+    if kind == web::NOTIFY {
+        let title : str = strings::before(e.text, "\t");
+        let message : str = strings::after(e.text, "\t");
+        b.show_toast(if message.len() == 0 { title } elif title.len() == 0 { message } else { f"{title}: {message}" });
+        return;
+    }
+    if kind == web::VIEW_ACTIVATE {
+        let target : usize = b.tab_for_view(e.view) ?? return;
+        b.activate(target);
         return;
     }
     let i : usize = b.tab_for_view(e.view) ?? return;

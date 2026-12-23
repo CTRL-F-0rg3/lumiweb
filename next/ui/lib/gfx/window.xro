@@ -189,7 +189,12 @@ public fn next_event() -> Event? {
 }
 
 impl Window {
+    // Physical pixels per logical pixel: the system's scale times the window's zoom.
     public fn scale(self) -> f32 = lumigfx::lg_window_scale(self.handle);
+    // The system's scale alone, for content with a zoom of its own (web pages).
+    public fn device_scale(self) -> f32 = lumigfx::lg_window_device_scale(self.handle);
+    // Zooms the whole window's drawing and coordinates ("size of the interface").
+    public fn set_zoom(self, zoom : f32) -> unit { lumigfx::lg_window_set_zoom(self.handle, zoom); }
     // Refresh rate of the window's monitor in Hz: draw at most this often.
     public fn refresh_hz(self) -> f32 {
         let hz : f32 = lumigfx::lg_window_refresh_hz(self.handle);

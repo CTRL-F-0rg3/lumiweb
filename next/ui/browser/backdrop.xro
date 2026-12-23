@@ -14,7 +14,6 @@ use import gfx::geom::Rect;
 use crate::browser::theme;
 
 const CELL : f32 = 56.0;          // one possible star per CELL × CELL square
-const STAR_CHANCE : u64 = 55;     // percent of cells that have a star
 const HASH_MASK : u64 = 2147483647;
 
 // Fills `r` (the whole window) with the gradient and the stars.
@@ -31,13 +30,18 @@ public fn card(mut c : Canvas, r : Rect, radius : f32) -> unit {
 }
 
 // `dim` scales every star's brightness.
+// How many cells get a star is the user's choice (theme::star_chance, 0 = none).
 fn stars(mut c : Canvas, r : Rect, radius : f32, dim : f32) -> unit {
+    let chance : u64 = theme::star_chance();
+    if chance == 0 {
+        return;
+    }
     let cols : i32 = (r.w / CELL) as i32 + 1;
     let rows : i32 = (r.h / CELL) as i32 + 1;
     for row in 0..rows {
         for col in 0..cols {
             let mut h : u64 = hash((col as u64) * 7919 + (row as u64) * 104729 + 17);
-            if h % 100 >= STAR_CHANCE {
+            if h % 100 >= chance {
                 continue;
             }
             h = hash(h);

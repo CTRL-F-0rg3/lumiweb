@@ -27,6 +27,8 @@ http = "1"
 content-security-policy = "0.9"
 # Firefox extensions, engine-independent part (also the built-in blocker's rules).
 lumi-webext = { path = "../webext" }
+# The extension API speaks JSON (extension_api.rs).
+serde_json = "1"
 # Per-site settings, shared with the patched servo-script.
 lumi-sitepolicy = { path = "../sitepolicy" }
 # Cookie type of Servo's SiteDataManager (cookie rules, src/sitedata.rs).
@@ -39,3 +41,4 @@ ureq = { version = "2", default-features = false, features = ["tls"] }
 # Local fixes to Servo crates; each patch is described in ../patches/README.md.
 [patch.crates-io]
 servo-script = { path = "../patches/servo-script" }
+servo-net = { path = "../patches/servo-net" }

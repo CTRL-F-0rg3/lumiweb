@@ -1,11 +1,14 @@
 // browser::theme — colours and sizes of the browser chrome, in one place.
 //
-// Palette: Firefox's dark Ash theme (grey window gradient) + LumiWeb's blue accent.
-// TODO(ui): load from ~/.config/lumiweb/theme so theme_engine can drive it.
+// Default look: Firefox's dark Ash theme (grey window gradient) + LumiWeb's blue
+// accent. The parts the user can change in the settings (background, accent, stars,
+// tab shape: browser/prefs.xro) are kept in gfx::palette registers: `apply` writes
+// them from a `Look`, and the functions below read them while drawing.
 
 use import gfx::color;
 use import gfx::color::Color;
 use import gfx::color::Stop;
+use import gfx::palette;
 
 // --- sizes (logical px) ------------------------------------------------------------
 // Compact on purpose; layout.xro and draw.xro derive the rest from these.
@@ -24,7 +27,6 @@ public const CONTENT_RADIUS : f32 = 10.0;
 public const WINDOW_RADIUS : f32 = 12.0;      // corners of the (non-maximised) window
 public const TAB_SIZE : f32 = 32.0;           // square tile of one tab icon
 public const TAB_GAP : f32 = 4.0;
-public const TAB_RADIUS : f32 = 16.0;          // = TAB_SIZE / 2: round tiles, pill rows
 public const FAVICON_SIZE : f32 = 16.0;
 public const BUTTON_SIZE : f32 = 28.0;
 public const BUTTON_RADIUS : f32 = 8.0;
@@ -41,32 +43,147 @@ public const PANEL_WIDTH : f32 = 320.0;        // popovers under the toolbar (si
 public const SCREEN_PADDING : f32 = 28.0;      // margin of LumiWeb's own screens
 public const SCREEN_MAX_WIDTH : f32 = 860.0;
 
-// How web pages are coloured: one of web::SCHEME_* (see browser/web.xro).
-public const PAGE_SCHEME : u32 = 2;           // force dark
-
 // Font indices in the canvas (in the order they are added in state::new).
 public const FONT_UI : usize = 0;
 
-// --- colours -----------------------------------------------------------------------
-// The "Ash" look of Firefox's dark theme (nova-ash@mozilla.org): a grey gradient
-// across the whole window, with the sidebar and toolbar see-through on top of it,
-// and LumiWeb's blue as the accent.
+// --- the look the user chooses ---------------------------------------------------------
 
-// The window background: linear-gradient(90deg, #3F3E42 0%, #252428 60%, #171519 100%).
+// Backgrounds (Look.backdrop).
+public const BACKDROP_ASH : i64 = 0;       // Firefox's Ash: graphite
+public const BACKDROP_NAVY : i64 = 1;
+public const BACKDROP_VIOLET : i64 = 2;
+public const BACKDROP_FOREST : i64 = 3;
+public const BACKDROP_OLED : i64 = 4;      // pure black, for OLED screens
+public const BACKDROP_CUSTOM : i64 = 5;    // Look.custom_start → Look.custom_end
+public const BACKDROPS : i64 = 6;
+public fn backdrop_name(i : i64) -> str {
+    if i == BACKDROP_ASH { return "Grafit"; }
+    if i == BACKDROP_NAVY { return "Granat"; }
+    if i == BACKDROP_VIOLET { return "Fiolet"; }
+    if i == BACKDROP_FOREST { return "Las"; }
+    if i == BACKDROP_OLED { return "Czerń"; }
+    "Własne"
+}
+
+// Accent colours (Look.accent): the group colours, then ACCENT_CUSTOM.
+public const ACCENT_CUSTOM : i64 = 8;
+
+// Tab tiles (Look.tab_shape).
+public const TAB_ROUND : i64 = 0;
+public const TAB_SQUARE : i64 = 1;         // rounded squares
+
+public struct Look {
+    public backdrop : i64,
+    public custom_start : u32,     // 0xRRGGBB, for BACKDROP_CUSTOM
+    public custom_end : u32,
+    public accent : i64,
+    public custom_accent : u32,    // 0xRRGGBB, for ACCENT_CUSTOM
+    public stars : i64,            // 0 none … 3 many
+    public tab_shape : i64,
+}
+
+public fn default_look() -> Look = Look {
+    backdrop: BACKDROP_ASH, custom_start: 0x2a3a5a, custom_end: 0x120f1c,
+    accent: 0, custom_accent: 0x4a90e2, stars: 2, tab_shape: TAB_ROUND,
+};
+
+// gfx::palette registers (colours, then numbers).
+const R_FRAME_START : u32 = 0;
+const R_FRAME_MID : u32 = 1;
+const R_FRAME_END : u32 = 2;
+const R_BACKGROUND : u32 = 3;
+const R_SURFACE : u32 = 4;
+const R_PANEL : u32 = 5;
+const R_ACCENT : u32 = 6;
+const V_STAR_CHANCE : u32 = 0;    // percent of the backdrop's cells with a star
+const V_TAB_ROUND : u32 = 1;      // 1 = round tab tiles, 0 = rounded squares
+
+// Writes the registers for `look`; drawing picks it up from the next frame.
+public fn apply(look : Look) -> unit {
+    let mut start : Color = color::hex(preset_start(look.backdrop));
+    let mut end : Color = color::hex(preset_end(look.backdrop));
+    let mut mid : Color = color::hex(0x252428);
+    let mut surface : Color = color::hex(0x1d1b1f);
+    let mut panel : Color = color::hex(0x2b2a2e);
+    let mut background : Color = color::hex(0x121114);
+    if look.backdrop == BACKDROP_NAVY {
+        mid = color::hex(0x1a2036); surface = color::hex(0x151a2b); panel = color::hex(0x232a40); background = color::hex(0x0b0e18);
+    } elif look.backdrop == BACKDROP_VIOLET {
+        mid = color::hex(0x251b38); surface = color::hex(0x1c1529); panel = color::hex(0x2c2240); background = color::hex(0x0f0a17);
+    } elif look.backdrop == BACKDROP_FOREST {
+        mid = color::hex(0x1b2922); surface = color::hex(0x16201b); panel = color::hex(0x24322b); background = color::hex(0x0b120e);
+    } elif look.backdrop == BACKDROP_OLED {
+        mid = color::hex(0x0a0a0a); surface = color::hex(0x0c0c0c); panel = color::hex(0x1a1a1a); background = color::hex(0x000000);
+    } elif look.backdrop == BACKDROP_CUSTOM {
+        start = color::hex(look.custom_start);
+        end = color::hex(look.custom_end);
+        mid = color::mix(start, end, 0.6);
+        surface = color::mix(end, start, 0.15);
+        panel = color::mix(end, start, 0.45);
+        background = color::mix(end, color::black(), 0.3);
+    }
+    palette::set_color(R_FRAME_START, start);
+    palette::set_color(R_FRAME_MID, mid);
+    palette::set_color(R_FRAME_END, end);
+    palette::set_color(R_SURFACE, surface);
+    palette::set_color(R_PANEL, panel);
+    palette::set_color(R_BACKGROUND, background);
+    palette::set_color(R_ACCENT, if look.accent == ACCENT_CUSTOM { color::hex(look.custom_accent) } else { group_color(look.accent as u32) });
+    let chance : f32 = if look.stars <= 0 { 0.0 } elif look.stars == 1 { 25.0 } elif look.stars == 2 { 55.0 } else { 85.0 };
+    palette::set_value(V_STAR_CHANCE, chance);
+    palette::set_value(V_TAB_ROUND, if look.tab_shape == TAB_SQUARE { 0.0 } else { 1.0 });
+}
+
+// The two ends of a preset background's gradient (0xRRGGBB).
+fn preset_start(i : i64) -> u32 {
+    if i == BACKDROP_NAVY { return 0x2c3550; }
+    if i == BACKDROP_VIOLET { return 0x3e2f55; }
+    if i == BACKDROP_FOREST { return 0x2f4238; }
+    if i == BACKDROP_OLED { return 0x161616; }
+    0x3f3e42
+}
+fn preset_end(i : i64) -> u32 {
+    if i == BACKDROP_NAVY { return 0x0e1222; }
+    if i == BACKDROP_VIOLET { return 0x140e22; }
+    if i == BACKDROP_FOREST { return 0x0f1712; }
+    if i == BACKDROP_OLED { return 0x000000; }
+    0x171519
+}
+
+// A background's gradient for a small preview (the settings' samples), without
+// applying it; `custom_*` are used for BACKDROP_CUSTOM.
+public fn backdrop_preview(i : i64, custom_start : u32, custom_end : u32) -> [Stop] {
+    let start : u32 = if i == BACKDROP_CUSTOM { custom_start } else { preset_start(i) };
+    let end : u32 = if i == BACKDROP_CUSTOM { custom_end } else { preset_end(i) };
+    [color::stop(0.0, color::hex(start)), color::stop(1.0, color::hex(end))]
+}
+
+// Percent of the backdrop's cells that get a star (0 = no stars).
+public fn star_chance() -> u64 = palette::value_at(V_STAR_CHANCE) as u64;
+
+// Corner radius of a tab tile or row `height` high: round, or a rounded square.
+public fn tab_corner(height : f32) -> f32 = if palette::value_at(V_TAB_ROUND) > 0.5 { height / 2.0 } else { height * 0.28 };
+
+// --- colours -----------------------------------------------------------------------
+// The "Ash" look of Firefox's dark theme (nova-ash@mozilla.org) by default: a
+// gradient across the whole window, with the sidebar and toolbar see-through on
+// top of it, and the accent colour.
+
+// The window background: linear-gradient(90deg, start 0%, mid 60%, end 100%).
 public fn frame_stops() -> [Stop] = [
-    color::stop(0.0, color::hex(0x3f3e42)),
-    color::stop(0.6, color::hex(0x252428)),
-    color::stop(1.0, color::hex(0x171519)),
+    color::stop(0.0, palette::color_at(R_FRAME_START)),
+    color::stop(0.6, palette::color_at(R_FRAME_MID)),
+    color::stop(1.0, palette::color_at(R_FRAME_END)),
 ];
-public fn frame_start() -> Color = color::hex(0x3f3e42);   // left end: under the sidebar tiles
-public fn background() -> Color = color::hex(0x121114);    // solid fallback, dark text on pills
+public fn frame_start() -> Color = palette::color_at(R_FRAME_START);   // left end: under the sidebar tiles
+public fn background() -> Color = palette::color_at(R_BACKGROUND);    // solid fallback, dark text on pills
 public fn sidebar() -> Color = color::hex_alpha(0x000000, 0.10);   // tint over the gradient
 public fn toolbar() -> Color = color::hex_alpha(0x000000, 0.20);
-public fn field() -> Color = color::hex(0x1d1b1f);          // address bar and text fields
-public fn field_hover() -> Color = color::hex(0x232125);
-public fn field_focus() -> Color = color::hex(0x272429);
-public fn field_border() -> Color = color::hex(0x3f3e42);
-public fn surface() -> Color = color::hex(0x1d1b1f);        // page card, LumiWeb's screens
+public fn field() -> Color = palette::color_at(R_SURFACE);             // address bar and text fields
+public fn field_hover() -> Color = color::mix(palette::color_at(R_SURFACE), color::white(), 0.03);
+public fn field_focus() -> Color = color::mix(palette::color_at(R_SURFACE), color::white(), 0.05);
+public fn field_border() -> Color = palette::color_at(R_FRAME_START);
+public fn surface() -> Color = palette::color_at(R_SURFACE);           // page card, LumiWeb's screens
 public fn surface_hover() -> Color = color::hex_alpha(0xb7b6ba, 0.16);
 public fn surface_active() -> Color = color::hex_alpha(0xb7b6ba, 0.28);
 public fn border() -> Color = color::hex_alpha(0xffffff, 0.08);
@@ -74,12 +191,12 @@ public fn text() -> Color = color::hex(0xfcfbff);
 public fn text_dim() -> Color = color::hex_alpha(0xfcfbff, 0.55);
 public fn icon() -> Color = color::hex(0xe4e3e8);
 public fn icon_disabled() -> Color = color::hex_alpha(0xe4e3e8, 0.3);
-public fn accent() -> Color = color::hex(0x4a90e2);
+public fn accent() -> Color = palette::color_at(R_ACCENT);
 public fn accent_2() -> Color = color::hex(0x67666a);
-public fn selection() -> Color = color::hex_alpha(0x4a90e2, 0.35);
+public fn selection() -> Color = color::with_alpha(palette::color_at(R_ACCENT), 0.35);
 public fn shadow() -> Color = color::hex_alpha(0x000000, 0.45);
-public fn tooltip() -> Color = color::hex(0x2b2a2e);
-public fn panel() -> Color = color::hex(0x2b2a2e);       // menus, popovers, dialogs
+public fn tooltip() -> Color = palette::color_at(R_PANEL);
+public fn panel() -> Color = palette::color_at(R_PANEL);     // menus, popovers, dialogs
 public fn row_hover() -> Color = color::hex_alpha(0xffffff, 0.06);
 public fn success() -> Color = color::hex(0x3ecf6e);
 public fn warning() -> Color = color::hex(0xf0b429);
@@ -96,7 +213,7 @@ public fn star(kind : u64, brightness : f32) -> Color {
 // Tabs in the sidebar sit in round discs (rows become pills when the sidebar is wide).
 public fn tab_disc() -> Color = color::hex_alpha(0xffffff, 0.05);
 public fn tab_ring() -> Color = color::hex_alpha(0xffffff, 0.10);
-public fn tab_ring_active() -> Color = color::hex_alpha(0x4a90e2, 0.85);
+public fn tab_ring_active() -> Color = color::with_alpha(palette::color_at(R_ACCENT), 0.85);
 
 // Tab group colours, chosen by Group.color.
 public const GROUP_COLORS : u32 = 8;

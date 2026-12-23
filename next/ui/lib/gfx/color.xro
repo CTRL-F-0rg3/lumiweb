@@ -23,6 +23,21 @@ public fn hex_alpha(value : u32, a : f32) -> Color = Color {
     a,
 };
 
+// 0xRRGGBBAA (as stored by gfx::palette) and back.
+public fn from_rgba(value : u32) -> Color = Color {
+    r: ((value >> 24) & 255) as f32 / 255.0,
+    g: ((value >> 16) & 255) as f32 / 255.0,
+    b: ((value >> 8) & 255) as f32 / 255.0,
+    a: (value & 255) as f32 / 255.0,
+};
+public fn to_rgba(c : Color) -> u32 = (channel(c.r) << 24) | (channel(c.g) << 16) | (channel(c.b) << 8) | channel(c.a);
+fn channel(v : f32) -> u32 {
+    let x : f32 = v * 255.0 + 0.5;
+    if x <= 0.0 { return 0; }
+    if x >= 255.0 { return 255; }
+    x as u32
+}
+
 public fn transparent() -> Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
 public fn white() -> Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
 public fn black() -> Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };

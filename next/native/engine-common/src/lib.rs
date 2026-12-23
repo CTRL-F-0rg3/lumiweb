@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::ffi::{c_char, CString};
 use std::rc::Rc;
 
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 
 /// Colour schemes (`LW_COLOR_SCHEME_*`).
 pub mod color_scheme {
@@ -38,6 +38,12 @@ pub mod kind {
     pub const DOWNLOAD_REQUESTED: i32 = 16;
     pub const BLOCKED_COUNT: i32 = 17;
     pub const LOGIN_SUBMITTED: i32 = 18;
+    /// An extension asks to show tab `view` (tabs.update active).
+    pub const VIEW_ACTIVATE: i32 = 19;
+    /// Extensions' toolbar buttons changed (badge, icon, title, popup): ask again.
+    pub const EXTENSIONS_CHANGED: i32 = 20;
+    /// An extension's notification: `text` = "title\tmessage".
+    pub const NOTIFY: i32 = 21;
 }
 
 /// Per-site setting values (`LW_SITE_*`).
@@ -154,6 +160,24 @@ pub trait Engine: Sized + 'static {
     fn shutdown(&mut self) {}
     /// One of `color_scheme::*`; applies to all views, current and future.
     fn set_color_scheme(&mut self, _scheme: u32) {}
+    /// Fonts for pages' generic families ("" = the system's choice) and the default
+    /// text size in CSS px (0 = 16); for pages loaded afterwards.
+    fn set_page_fonts(&mut self, _sans: &str, _serif: &str, _mono: &str, _size: u32) {}
+
+    /// Loads the extensions folder again (after installing, removing, switching).
+    fn reload_extensions(&mut self) {}
+    /// Toolbar buttons of extensions for tab `view`: one line each,
+    /// "uuid\tname\ttitle\ticon file\tbadge\tbadge colour 0xRRGGBBAA\tpopup URL".
+    fn extension_buttons(&self, _view: u32) -> String { String::new() }
+    /// A button without a popup was clicked on tab `view` (action.onClicked).
+    fn extension_click(&mut self, _uuid: &str, _view: u32) {}
+    /// The moz-extension:// URL of an extension's options page ("" = none).
+    fn extension_options_url(&self, _id: &str) -> String { String::new() }
+    /// Keyboard commands of extensions (manifest `commands`), one line each:
+    /// "uuid\tcommand name\tsuggested shortcut\tdescription".
+    fn extension_commands(&self) -> String { String::new() }
+    /// The user pressed a command's shortcut on tab `view` (commands.onCommand).
+    fn extension_command(&mut self, _uuid: &str, _name: &str, _view: u32) {}
 
     fn create_view(&mut self, width: u32, height: u32, scale: f32) -> Result<u32, String>;
     fn destroy_view(&mut self, view: u32);
@@ -316,6 +340,19 @@ macro_rules! export_engine {
             pub extern "C" fn lw_engine_set_color_scheme(scheme: u32) { with(|e| e.set_color_scheme(scheme)) }
 
             #[no_mangle]
+            pub unsafe extern "C" fn lw_engine_set_page_fonts(
+                sans: *const u8, sans_len: usize,
+                serif: *const u8, serif_len: usize,
+                mono: *const u8, mono_len: usize,
+                size: u32,
+            ) {
+                let sans = $crate::text_arg(sans, sans_len).to_string();
+                let serif = $crate::text_arg(serif, serif_len).to_string();
+                let mono = $crate::text_arg(mono, mono_len).to_string();
+                with(|e| e.set_page_fonts(&sans, &serif, &mono, size))
+            }
+
+            #[no_mangle]
             pub extern "C" fn lw_engine_name() -> *const c_char {
                 RUNTIME.with(|rt| rt.borrow_mut().give_text(<$engine as Engine>::NAME.to_string()))
             }
@@ -446,6 +483,38 @@ macro_rules! export_engine {
 
             #[no_mangle]
             pub extern "C" fn lw_engine_site_data() -> *const c_char { give(|e| e.site_data()) }
+
+            #[no_mangle]
+            pub extern "C" fn lw_engine_reload_extensions() { with(|e| e.reload_extensions()) }
+
+            #[no_mangle]
+            pub extern "C" fn lw_engine_extension_buttons(view: u32) -> *const c_char { give(|e| e.extension_buttons(view)) }
+
+            #[no_mangle]
+            pub unsafe extern "C" fn lw_engine_extension_click(uuid: *const u8, len: usize, view: u32) {
+                let uuid = $crate::text_arg(uuid, len).to_string();
+                with(|e| e.extension_click(&uuid, view))
+            }
+
+            #[no_mangle]
+            pub unsafe extern "C" fn lw_engine_extension_options_url(id: *const u8, len: usize) -> *const c_char {
+                let id = $crate::text_arg(id, len).to_string();
+                give(|e| e.extension_options_url(&id))
+            }
+
+            #[no_mangle]
+            pub extern "C" fn lw_engine_extension_commands() -> *const c_char {
+                give(|e| e.extension_commands())
+            }
+
+            #[no_mangle]
+            pub unsafe extern "C" fn lw_engine_extension_command(
+                uuid: *const u8, uuid_len: usize, name: *const u8, name_len: usize, view: u32,
+            ) {
+                let uuid = $crate::text_arg(uuid, uuid_len).to_string();
+                let name = $crate::text_arg(name, name_len).to_string();
+                with(|e| e.extension_command(&uuid, &name, view))
+            }
 
             #[no_mangle]
             pub unsafe extern "C" fn lw_engine_clear_site_data(site: *const u8, len: usize, types: u32) {

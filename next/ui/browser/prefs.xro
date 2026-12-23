@@ -1,0 +1,373 @@
+// browser::prefs — the browser-wide settings: what they are, where they are kept,
+// and how a change takes effect.
+//
+// Each setting has a number (P_* for choices, T_* for texts) used by the settings
+// panel (browser/settings.xro) and its actions:
+//   actions::PREF_SET  arg pack(P_*, value)   a choice was clicked
+//   actions::PREF_TEXT arg T_*                asks for a text in a dialog
+// They are stored by lumicore (db::setting / db::text_setting) under the names in
+// `key_of` / `text_key_of`, and applied by `apply`: the theme's palette registers,
+// the window zoom, the engine (page colours, fonts), new tabs' zoom.
+//
+// Settings that belong to one feature stay in its module (passwords, sessions,
+// power, cookies); the panel shows those through the feature's own actions.
+
+use import gfx::color;
+use crate::browser::db;
+use crate::browser::state::Browser;
+use crate::browser::strings;
+use crate::browser::theme;
+use crate::browser::theme::Look;
+use crate::browser::web;
+
+// --- choices -----------------------------------------------------------------------------
+public const P_BACKDROP : i64 = 1;      // theme::BACKDROP_*
+public const P_ACCENT : i64 = 2;        // theme group colour index, or theme::ACCENT_CUSTOM
+public const P_STARS : i64 = 3;         // 0 none, 1 few, 2 normal, 3 many
+public const P_UI_SCALE : i64 = 4;      // index into scales()
+public const P_TAB_SHAPE : i64 = 5;     // theme::TAB_*
+public const P_SEARCH : i64 = 6;        // SEARCH_*
+public const P_NEW_TAB : i64 = 7;       // NEW_TAB_*
+public const P_PAGE_ZOOM : i64 = 8;     // index into scales()
+public const P_PAGE_SCHEME : i64 = 9;   // web::SCHEME_*
+public const P_PAGE_FONT_SIZE : i64 = 10;   // index into font_sizes()
+public const P_SMOOTH : i64 = 11;       // 1 = smooth mouse-wheel scrolling
+public const P_LAST : i64 = 11;
+
+// --- texts -------------------------------------------------------------------------------
+public const T_ACCENT : i64 = 1;        // "#rrggbb", the custom accent
+public const T_BACKDROP_START : i64 = 2; // "#rrggbb", custom background, left
+public const T_BACKDROP_END : i64 = 3;  // "#rrggbb", custom background, right
+public const T_SEARCH : i64 = 4;        // custom search address, %s = the query
+public const T_HOME : i64 = 5;          // the home page new tabs may open
+public const T_UI_FONT : i64 = 6;       // font family of the interface ("" = sans-serif)
+public const T_PAGE_SANS : i64 = 7;     // pages' sans-serif family ("" = system)
+public const T_PAGE_SERIF : i64 = 8;
+public const T_PAGE_MONO : i64 = 9;
+public const T_LAST : i64 = 9;
+
+public const SEARCH_DUCKDUCKGO : i64 = 0;
+public const SEARCH_GOOGLE : i64 = 1;
+public const SEARCH_STARTPAGE : i64 = 2;
+public const SEARCH_BRAVE : i64 = 3;
+public const SEARCH_BING : i64 = 4;
+public const SEARCH_ECOSIA : i64 = 5;
+public const SEARCH_CUSTOM : i64 = 6;
+public const SEARCH_ENGINES : i64 = 7;
+
+public const NEW_TAB_START : i64 = 0;   // the start screen, address bar focused
+public const NEW_TAB_HOME : i64 = 1;    // T_HOME
+
+public struct Prefs {
+    // Indexed by P_* / T_* (index 0 unused).
+    public values : [i64],
+    public texts : [str],
+}
+
+public fn new() -> Prefs = Prefs { values: [], texts: [] };
+
+// --- what each setting is ---------------------------------------------------------------
+
+fn key_of(p : i64) -> str {
+    if p == P_BACKDROP { return "look_backdrop"; }
+    if p == P_ACCENT { return "look_accent"; }
+    if p == P_STARS { return "look_stars"; }
+    if p == P_UI_SCALE { return "ui_scale"; }
+    if p == P_TAB_SHAPE { return "look_tab_shape"; }
+    if p == P_SEARCH { return "search_engine"; }
+    if p == P_NEW_TAB { return "new_tab"; }
+    if p == P_PAGE_ZOOM { return "page_zoom"; }
+    if p == P_PAGE_SCHEME { return "page_scheme"; }
+    if p == P_PAGE_FONT_SIZE { return "page_font_size"; }
+    if p == P_SMOOTH { return "smooth_scroll"; }
+    ""
+}
+
+public fn default_of(p : i64) -> i64 {
+    if p == P_STARS { return 2; }
+    if p == P_UI_SCALE { return 2; }        // 100 %
+    if p == P_PAGE_ZOOM { return 2; }       // 100 %
+    if p == P_PAGE_SCHEME { return web::SCHEME_FORCE_DARK as i64; }
+    if p == P_PAGE_FONT_SIZE { return 1; }  // 16 px
+    if p == P_SMOOTH { return 1; }
+    0
+}
+
+// How many values a choice has (values are 0..count).
+public fn count_of(p : i64) -> i64 {
+    if p == P_BACKDROP { return theme::BACKDROPS; }
+    if p == P_ACCENT { return theme::ACCENT_CUSTOM + 1; }
+    if p == P_STARS { return 4; }
+    if p == P_UI_SCALE or p == P_PAGE_ZOOM { return scales().len() as i64; }
+    if p == P_TAB_SHAPE { return 2; }
+    if p == P_SEARCH { return SEARCH_ENGINES; }
+    if p == P_NEW_TAB { return 2; }
+    if p == P_PAGE_SCHEME { return 3; }
+    if p == P_PAGE_FONT_SIZE { return font_sizes().len() as i64; }
+    if p == P_SMOOTH { return 2; }
+    0
+}
+
+fn text_key_of(t : i64) -> str {
+    if t == T_ACCENT { return "look_accent_custom"; }
+    if t == T_BACKDROP_START { return "look_backdrop_start"; }
+    if t == T_BACKDROP_END { return "look_backdrop_end"; }
+    if t == T_SEARCH { return "search_custom"; }
+    if t == T_HOME { return "home_page"; }
+    if t == T_UI_FONT { return "ui_font"; }
+    if t == T_PAGE_SANS { return "page_font_sans"; }
+    if t == T_PAGE_SERIF { return "page_font_serif"; }
+    if t == T_PAGE_MONO { return "page_font_mono"; }
+    ""
+}
+
+public fn text_default_of(t : i64) -> str {
+    if t == T_ACCENT { return "#4a90e2"; }
+    if t == T_BACKDROP_START { return "#2a3a5a"; }
+    if t == T_BACKDROP_END { return "#120f1c"; }
+    if t == T_SEARCH { return "https://duckduckgo.com/?q=%s"; }
+    if t == T_HOME { return "https://duckduckgo.com"; }
+    ""
+}
+
+// The dialog that asks for a text: its title and hint.
+public fn text_title(t : i64) -> str {
+    if t == T_ACCENT { return "Własny kolor akcentu"; }
+    if t == T_BACKDROP_START { return "Własne tło: kolor z lewej"; }
+    if t == T_BACKDROP_END { return "Własne tło: kolor z prawej"; }
+    if t == T_SEARCH { return "Własna wyszukiwarka"; }
+    if t == T_HOME { return "Strona domowa"; }
+    if t == T_UI_FONT { return "Czcionka interfejsu"; }
+    if t == T_PAGE_SANS { return "Czcionka stron (bezszeryfowa)"; }
+    if t == T_PAGE_SERIF { return "Czcionka stron (szeryfowa)"; }
+    "Czcionka stron (o stałej szerokości)"
+}
+
+public fn text_hint(t : i64) -> str {
+    if t == T_ACCENT or t == T_BACKDROP_START or t == T_BACKDROP_END { return "Kolor w zapisie #rrggbb, np. #4a90e2"; }
+    if t == T_SEARCH { return "Adres z %s w miejscu zapytania"; }
+    if t == T_HOME { return "Adres strony, np. https://wikipedia.org"; }
+    "Nazwa rodziny czcionek (pusta = domyślna systemu)"
+}
+
+// UI scale and page zoom, in percent.
+public fn scales() -> [i64] = [80, 90, 100, 110, 125, 150];
+// Default text size of pages, CSS px.
+public fn font_sizes() -> [i64] = [14, 16, 18, 20];
+
+public fn search_name(i : i64) -> str {
+    if i == SEARCH_DUCKDUCKGO { return "DuckDuckGo"; }
+    if i == SEARCH_GOOGLE { return "Google"; }
+    if i == SEARCH_STARTPAGE { return "Startpage"; }
+    if i == SEARCH_BRAVE { return "Brave"; }
+    if i == SEARCH_BING { return "Bing"; }
+    if i == SEARCH_ECOSIA { return "Ecosia"; }
+    "Własna"
+}
+
+fn search_template(i : i64) -> str {
+    if i == SEARCH_GOOGLE { return "https://www.google.com/search?q=%s"; }
+    if i == SEARCH_STARTPAGE { return "https://www.startpage.com/do/search?query=%s"; }
+    if i == SEARCH_BRAVE { return "https://search.brave.com/search?q=%s"; }
+    if i == SEARCH_BING { return "https://www.bing.com/search?q=%s"; }
+    if i == SEARCH_ECOSIA { return "https://www.ecosia.org/search?q=%s"; }
+    "https://duckduckgo.com/?q=%s"
+}
+
+// --- reading -----------------------------------------------------------------------------
+
+public fn get(b : Browser, p : i64) -> i64 {
+    if p <= 0 or p as usize >= b.prefs.values.len() {
+        return default_of(p);
+    }
+    b.prefs.values[p as usize]
+}
+
+public fn text(b : Browser, t : i64) -> str {
+    if t <= 0 or t as usize >= b.prefs.texts.len() {
+        return text_default_of(t);
+    }
+    b.prefs.texts[t as usize]
+}
+
+public fn on(b : Browser, p : i64) -> bool = get(b, p) == 1;
+
+// The search address for the chosen engine, %s = where the query goes.
+public fn search(b : Browser) -> str {
+    let engine : i64 = get(b, P_SEARCH);
+    if engine == SEARCH_CUSTOM {
+        let custom : str = text(b, T_SEARCH);
+        if strings::contains(custom, "%s") {
+            return custom;
+        }
+    }
+    search_template(engine)
+}
+
+// What a new tab opens ("" = the start screen).
+public fn new_tab_url(b : Browser) -> str = if get(b, P_NEW_TAB) == NEW_TAB_HOME { text(b, T_HOME) } else { "" };
+
+// The zoom new pages start with (1 = 100 %).
+public fn page_zoom(b : Browser) -> f32 = percent(scales(), get(b, P_PAGE_ZOOM), 100) as f32 / 100.0;
+
+fn percent(list : [i64], index : i64, fallback : i64) -> i64 =
+    if index >= 0 and (index as usize) < list.len() { list[index as usize] } else { fallback };
+
+// "#4a90e2" / "4a90e2" -> 0x4a90e2; none if it is not a colour.
+public fn parse_color(text : str) -> u32? {
+    let t : str = strings::trim(text);
+    let digits : str = if t.len() > 0 and t[0] == '#' as u8 { t[1..t.len()] } else { t };
+    if digits.len() != 6 {
+        return none;
+    }
+    let mut value : u32 = 0;
+    for i in 0..6 {
+        let c : u8 = digits[i];
+        let d : u32 = if c >= '0' as u8 and c <= '9' as u8 { (c - '0' as u8) as u32 }
+            elif c >= 'a' as u8 and c <= 'f' as u8 { (c - 'a' as u8) as u32 + 10 }
+            elif c >= 'A' as u8 and c <= 'F' as u8 { (c - 'A' as u8) as u32 + 10 }
+            else { return none; };
+        value = value * 16 + d;
+    }
+    some(value)
+}
+
+fn color_or(text : str, fallback : u32) -> u32 = parse_color(text) ?? fallback;
+
+fn is_color(text : str) -> bool {
+    match parse_color(text) {
+        some(_) => true,
+        none => false,
+    }
+}
+
+// --- loading, changing, applying ---------------------------------------------------------
+
+// Once at start-up, after the database is open: reads every setting and applies them.
+public fn load(mut b : Browser) -> unit {
+    b.prefs.values = [0];
+    for p in 1..(P_LAST + 1) {
+        b.prefs.values.push(db::setting(key_of(p), default_of(p)));
+    }
+    b.prefs.texts = [""];
+    for t in 1..(T_LAST + 1) {
+        b.prefs.texts.push(db::text_setting(text_key_of(t), text_default_of(t)));
+    }
+    apply_look(b);
+    apply_scale(b);
+    apply_pages(b);
+}
+
+// A choice from the panel. Out-of-range values are ignored.
+public fn set(mut b : Browser, p : i64, value : i64) -> unit {
+    if p <= 0 or p > P_LAST or value < 0 or value >= count_of(p) {
+        return;
+    }
+    b.prefs.values[p as usize] = value;
+    db::set_setting(key_of(p), value);
+    after_change(b, p, false);
+    b.dirty = true;
+}
+
+// A text from a dialog. Colours must be colours; an empty font means "the default".
+public fn set_text(mut b : Browser, t : i64, value : str) -> unit {
+    if t <= 0 or t > T_LAST {
+        return;
+    }
+    let v : str = strings::trim(value);
+    if (t == T_ACCENT or t == T_BACKDROP_START or t == T_BACKDROP_END) and not is_color(v) {
+        b.show_toast("To nie jest kolor: wpisz go jako #rrggbb, np. #4a90e2.");
+        return;
+    }
+    if t == T_SEARCH and not strings::contains(v, "%s") {
+        b.show_toast("Adres wyszukiwarki musi zawierać %s w miejscu zapytania.");
+        return;
+    }
+    b.prefs.texts[t as usize] = v;
+    db::set_text_setting(text_key_of(t), v);
+    // Choosing a custom value also selects it.
+    if t == T_ACCENT {
+        set(b, P_ACCENT, theme::ACCENT_CUSTOM);
+    } elif t == T_BACKDROP_START or t == T_BACKDROP_END {
+        set(b, P_BACKDROP, theme::BACKDROP_CUSTOM);
+    } elif t == T_SEARCH {
+        set(b, P_SEARCH, SEARCH_CUSTOM);
+    } elif t == T_HOME {
+        set(b, P_NEW_TAB, NEW_TAB_HOME);
+    }
+    after_change(b, t, true);
+    b.dirty = true;
+}
+
+fn after_change(mut b : Browser, which : i64, is_text : bool) -> unit {
+    if is_text {
+        if which == T_UI_FONT {
+            b.reload_ui_font();
+        } elif which == T_PAGE_SANS or which == T_PAGE_SERIF or which == T_PAGE_MONO {
+            apply_pages(b);
+            b.show_toast("Nowe czcionki obejmą strony po odświeżeniu.");
+        } else {
+            apply_look(b);
+        }
+        return;
+    }
+    if which == P_UI_SCALE {
+        apply_scale(b);
+    } elif which == P_PAGE_SCHEME or which == P_PAGE_FONT_SIZE {
+        apply_pages(b);
+        if which == P_PAGE_FONT_SIZE {
+            b.show_toast("Nowy rozmiar tekstu obejmie strony po odświeżeniu.");
+        }
+    } elif which == P_PAGE_ZOOM {
+        b.zoom_all(page_zoom(b));
+    } else {
+        apply_look(b);
+    }
+}
+
+// Back to every default (the panel's last button). Feature settings stay.
+public fn reset(mut b : Browser) -> unit {
+    for p in 1..(P_LAST + 1) {
+        b.prefs.values[p as usize] = default_of(p);
+        db::set_setting(key_of(p), default_of(p));
+    }
+    for t in 1..(T_LAST + 1) {
+        b.prefs.texts[t as usize] = text_default_of(t);
+        db::set_text_setting(text_key_of(t), text_default_of(t));
+    }
+    apply_look(b);
+    apply_scale(b);
+    apply_pages(b);
+    b.reload_ui_font();
+    b.zoom_all(page_zoom(b));
+    b.dirty = true;
+}
+
+fn apply_look(b : Browser) -> unit {
+    theme::apply(Look {
+        backdrop: get(b, P_BACKDROP),
+        custom_start: color_or(text(b, T_BACKDROP_START), 0x2a3a5a),
+        custom_end: color_or(text(b, T_BACKDROP_END), 0x120f1c),
+        accent: get(b, P_ACCENT),
+        custom_accent: color_or(text(b, T_ACCENT), 0x4a90e2),
+        stars: get(b, P_STARS),
+        tab_shape: get(b, P_TAB_SHAPE),
+    });
+}
+
+fn apply_scale(mut b : Browser) -> unit {
+    let zoom : f32 = percent(scales(), get(b, P_UI_SCALE), 100) as f32 / 100.0;
+    b.window.set_zoom(zoom);
+    // The page area changed size in physical pixels: views follow.
+    b.sync_view_size();
+}
+
+fn apply_pages(b : Browser) -> unit {
+    web::set_color_scheme(get(b, P_PAGE_SCHEME) as u32);
+    let size : i64 = percent(font_sizes(), get(b, P_PAGE_FONT_SIZE), 16);
+    web::set_page_fonts(text(b, T_PAGE_SANS), text(b, T_PAGE_SERIF), text(b, T_PAGE_MONO), size as u32);
+}
+
+// The panel's colour swatches: the colour an accent choice stands for.
+public fn accent_color(b : Browser, i : i64) -> color::Color =
+    if i == theme::ACCENT_CUSTOM { color::hex(color_or(text(b, T_ACCENT), 0x4a90e2)) } else { theme::group_color(i as u32) };

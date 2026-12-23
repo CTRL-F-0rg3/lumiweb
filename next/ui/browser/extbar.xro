@@ -1,0 +1,479 @@
+// browser::extbar — extension buttons at the right end of the address bar, and
+// their popups.
+//
+// The engine says which extensions have a toolbar button and what it shows for
+// the active tab (web::extension_buttons: title, icon file, badge, popup page).
+// The first MAX_SHOWN get a button of their own; the puzzle button after them
+// lists every extension and leads to lumi://dodatki.
+//
+// Extensions' keyboard commands (manifest `commands`) are read with the buttons;
+// `shortcut` runs them: "_execute_action" opens the popup, others go to the
+// extension (commands.onCommand). The browser's own shortcuts come first.
+//
+// A popup is an engine view of its own (not a tab): created when the button is
+// clicked, drawn in a panel under the button, sized to its page (POPUP_SIZE
+// script), and given the mouse and keyboard while the mouse is over it or it was
+// clicked. A click outside, Escape, or the page calling window.close() closes it.
+
+use import gfx::color;
+use import gfx::color::Color;
+use import gfx::geom;
+use import gfx::geom::Rect;
+use import gfx::texture;
+use import gfx::texture::Texture;
+use import gfx::window;
+use crate::browser::actions;
+use crate::browser::keys;
+use crate::browser::keys::Binding;
+use import gfx::window::Event;
+use crate::browser::layout;
+use crate::browser::state::Browser;
+use crate::browser::strings;
+use crate::browser::theme;
+use crate::browser::ui;
+use crate::browser::web;
+use crate::browser::web::Pixels;
+use crate::browser::web::WebEvent;
+
+// Buttons of their own; the rest are in the puzzle menu.
+public const MAX_SHOWN : usize = 3;
+
+const POPUP_MIN_W : f32 = 200.0;
+const POPUP_MIN_H : f32 = 60.0;
+const POPUP_MAX_W : f32 = 800.0;
+const POPUP_MAX_H : f32 = 600.0;
+// The popup measures itself this often during its first seconds.
+const MEASURE_SECONDS : f64 = 3.0;
+const MEASURE_EVERY : f64 = 0.25;
+// The page's natural size, "width height" in CSS pixels.
+const POPUP_SIZE : str = "(() => { const d = document.documentElement; const old = d.style.width; d.style.width = 'max-content'; const w = Math.ceil(d.getBoundingClientRect().width); d.style.width = Math.max(w, 200) + 'px'; const h = Math.ceil(Math.max(d.scrollHeight, document.body ? document.body.scrollHeight : 0)); d.style.width = old; return w + ' ' + h; })()";
+
+public struct Button {
+    public uuid : str,
+    public name : str,
+    public title : str,
+    public badge : str,
+    public badge_color : Color,
+    public popup : str,
+    public icon : Texture,
+    public has_icon : bool,
+}
+
+// A keyboard command of an extension.
+public struct Command {
+    public uuid : str,
+    public name : str,
+    public description : str,
+    public keys : Binding,
+}
+
+public struct ExtBar {
+    public buttons : [Button],
+    public commands : [Command],
+    // The view the buttons were read for (badges are per tab), and whether the
+    // engine said they changed since.
+    public read_for : u32,
+    public stale : bool,
+    // The open popup: its view, the button it hangs under, where it is drawn.
+    public popup_view : u32,
+    public popup_uuid : str,
+    public popup_rect : Rect,
+    public popup_frame : Texture,
+    public has_frame : bool,
+    public popup_focused : bool,
+    public popup_pressed : bool,
+    public size_request : u32,
+    // When the popup opened and was last measured (window::time()).
+    public opened_at : f64,
+    public measured_at : f64,
+}
+
+public fn new() -> ExtBar = ExtBar {
+    buttons: [], commands: [], read_for: 0, stale: true, popup_view: 0, popup_uuid: "",
+    popup_rect: geom::rect(0.0, 0.0, 0.0, 0.0), popup_frame: Texture { handle: 0, width: 0, height: 0 },
+    has_frame: false, popup_focused: false, popup_pressed: false, size_request: 0,
+    opened_at: 0.0, measured_at: 0.0,
+};
+
+// How many slots the address bar keeps for extensions (buttons + the puzzle).
+public fn slots(b : Browser) -> usize {
+    let n : usize = b.extbar.buttons.len();
+    if n == 0 { 0 } elif n > MAX_SHOWN { MAX_SHOWN + 1 } else { n + 1 }
+}
+
+// The extensions changed (installed, switched, a badge…): read them again.
+public fn invalidate(mut b : Browser) -> unit {
+    b.extbar.stale = true;
+    b.dirty = true;
+}
+
+// Reads the buttons when they changed or another tab is shown.
+public fn update(mut b : Browser) -> unit {
+    let view : u32 = b.active_view();
+    if not b.extbar.stale and b.extbar.read_for == view {
+        return;
+    }
+    if b.extbar.stale {
+        read_commands(b);
+    }
+    b.extbar.stale = false;
+    b.extbar.read_for = view;
+    let lines : [str] = strings::lines(web::extension_buttons(view));
+    let mut list : [Button] = [];
+    for k in 0..lines.len() {
+        let f : [str] = strings::split(lines[k], '\t' as u8);
+        if f.len() < 7 {
+            continue;
+        }
+        let rgba : i64 = strings::parse_int(f[5]) ?? 0;
+        let badge_color : Color = if rgba == 0 { theme::accent() } else { color::from_rgba(rgba as u32) };
+        let mut button : Button = Button {
+            uuid: f[0], name: f[1], title: f[2], badge: f[4], badge_color, popup: f[6],
+            icon: Texture { handle: 0, width: 0, height: 0 }, has_icon: false,
+        };
+        // Icons are kept: only new extensions load theirs.
+        let mut reused : bool = false;
+        for old in 0..b.extbar.buttons.len() {
+            if b.extbar.buttons[old].uuid == button.uuid and b.extbar.buttons[old].has_icon {
+                button.icon = b.extbar.buttons[old].icon;
+                button.has_icon = true;
+                b.extbar.buttons[old].has_icon = false;
+                reused = true;
+            }
+        }
+        if not reused and f[3].len() > 0 {
+            button.icon = texture::load_image(f[3]) catch { Texture { handle: 0, width: 0, height: 0 } };
+            button.has_icon = button.icon.handle != 0;
+        }
+        list.push(button);
+    }
+    for old in 0..b.extbar.buttons.len() {
+        if b.extbar.buttons[old].has_icon {
+            b.extbar.buttons[old].icon.destroy();
+        }
+    }
+    b.extbar.buttons = list;
+    b.dirty = true;
+}
+
+fn read_commands(mut b : Browser) -> unit {
+    let lines : [str] = strings::lines(web::extension_commands());
+    let mut list : [Command] = [];
+    for k in 0..lines.len() {
+        let f : [str] = strings::split(lines[k], '\t' as u8);
+        if f.len() < 4 or f[2].len() == 0 {
+            continue;
+        }
+        // Shortcuts LumiWeb cannot read (MacCtrl, media keys) are left out.
+        let binding : Binding = keys::parse_spec(f[2]) ?? continue;
+        list.push(Command { uuid: f[0], name: f[1], description: f[3], keys: binding });
+    }
+    b.extbar.commands = list;
+}
+
+// A key press: runs the extension command it is the shortcut of, if any.
+public fn shortcut(mut b : Browser, e : Event) -> bool {
+    for k in 0..b.extbar.commands.len() {
+        let c : Command = b.extbar.commands[k];
+        if not keys::matches(c.keys, e) {
+            continue;
+        }
+        if strings::starts_with(c.name, "_execute_") {
+            let i : i64 = button_index(b, c.uuid);
+            if i >= 0 {
+                click(b, i);
+            }
+        } else {
+            web::extension_command(c.uuid, c.name, b.active_view());
+        }
+        b.dirty = true;
+        return true;
+    }
+    false
+}
+
+fn button_index(b : Browser, uuid : str) -> i64 {
+    for k in 0..b.extbar.buttons.len() {
+        if b.extbar.buttons[k].uuid == uuid {
+            return k as i64;
+        }
+    }
+    -1
+}
+
+// --- drawing ----------------------------------------------------------------------------
+
+// The buttons in `area` (one BAR_BUTTON slot each, from the left).
+public fn draw(mut b : Browser, area : Rect, slot : f32) -> unit {
+    let n : usize = b.extbar.buttons.len();
+    if n == 0 {
+        return;
+    }
+    // A thin line between the page's buttons and the extensions'.
+    b.canvas.fill(geom::rect(area.x - 4.0, area.center_y() - 8.0, 1.0, 16.0), 0.5, theme::border());
+    let shown : usize = if n > MAX_SHOWN { MAX_SHOWN } else { n };
+    for k in 0..shown {
+        let r : Rect = geom::rect(area.x + k as f32 * (slot + 2.0), area.y, slot, area.h);
+        draw_button(b, k, r);
+    }
+    let puzzle : Rect = geom::rect(area.x + shown as f32 * (slot + 2.0), area.y, slot, area.h);
+    hover(b, puzzle, actions::EXT_MENU, 0, "Dodatki");
+    puzzle_icon(b, puzzle.centered(14.0, 14.0), theme::icon());
+}
+
+fn draw_button(mut b : Browser, k : usize, r : Rect) -> unit {
+    let button : Button = b.extbar.buttons[k];
+    let open : bool = b.extbar.popup_view != 0 and b.extbar.popup_uuid == button.uuid;
+    if open {
+        b.canvas.fill(r, theme::BUTTON_RADIUS, theme::surface_active());
+    }
+    hover(b, r, actions::EXT_CLICK, k as i64, button.title);
+    if button.has_icon {
+        b.canvas.image(button.icon, r.centered(16.0, 16.0), 2.0, 1.0);
+    } else {
+        // No icon (or one lumigfx cannot read, such as SVG): the name's first letter.
+        let letter : str = if button.name.len() > 0 { button.name[0..1] } else { "?" };
+        b.canvas.circle(r.center_x(), r.center_y(), 8.0, theme::accent());
+        ui::label_centered(b, r, letter, theme::SMALL_FONT_SIZE, theme::background());
+    }
+    if button.badge.len() > 0 {
+        let size : f32 = theme::SMALL_FONT_SIZE - 3.0;
+        let w : f32 = geom::max_f(ui::text_width(b, button.badge, size) + 6.0, 12.0);
+        let badge : Rect = geom::rect(r.right() - w + 3.0, r.bottom() - 10.0, w, 12.0);
+        b.canvas.fill(badge, 6.0, button.badge_color);
+        ui::label_centered(b, badge.inset(-4.0), button.badge, size, color::white());
+    }
+}
+
+fn hover(mut b : Browser, r : Rect, action : i32, arg : i64, tip : str) -> unit {
+    if ui::is_hot(b, action, arg) {
+        b.canvas.fill(r, theme::BUTTON_RADIUS, theme::surface_hover());
+        b.tip_text = tip;
+        b.tip_anchor = r;
+    }
+    ui::zone(b, r, action, arg);
+}
+
+// A puzzle piece: a square with a knob on top and on the right.
+fn puzzle_icon(mut b : Browser, r : Rect, c : Color) -> unit {
+    let body : Rect = geom::rect(r.x, r.y + 3.0, r.w - 3.0, r.h - 3.0);
+    b.canvas.stroke(body, 2.0, 1.5, c);
+    b.canvas.circle(body.center_x(), body.y, 2.5, c);
+    b.canvas.circle(body.right(), body.center_y(), 2.5, c);
+}
+
+// The popup panel (drawn over the page, under the chrome's other panels).
+public fn draw_popup(mut b : Browser) -> unit {
+    if b.extbar.popup_view == 0 {
+        return;
+    }
+    let r : Rect = b.extbar.popup_rect;
+    b.canvas.shadow(r.offset(0.0, 4.0), 10.0, 18.0, theme::shadow());
+    b.canvas.fill_bordered(r.inset(-1.0), 11.0, color::white(), 1.0, theme::border());
+    if b.extbar.has_frame {
+        let frame : Texture = b.extbar.popup_frame;
+        b.canvas.image(frame, r, 10.0, 1.0);
+    }
+    // Clicks on it are the popup's (input.xro routes them), not the page's.
+    ui::zone(b, r, actions::SWALLOW, 0);
+}
+
+// --- the popup ----------------------------------------------------------------------------
+
+// A click on button `k` (or its puzzle menu item): its popup, or the extension's
+// own handler.
+public fn click(mut b : Browser, k : i64) -> unit {
+    if k < 0 or k as usize >= b.extbar.buttons.len() {
+        return;
+    }
+    // The popup hangs under the button, or under the puzzle for the others.
+    let area : Rect = b.layout().extensions;
+    let slot : i64 = if k < MAX_SHOWN as i64 { k } else { MAX_SHOWN as i64 };
+    let step : f32 = layout::BAR_BUTTON + 2.0;
+    let anchor : Rect = geom::rect(area.x + slot as f32 * step, area.y, layout::BAR_BUTTON, area.h);
+    let button : Button = b.extbar.buttons[k as usize];
+    let was_open : bool = b.extbar.popup_view != 0 and b.extbar.popup_uuid == button.uuid;
+    close_popup(b);
+    if was_open {
+        return;
+    }
+    if button.popup.len() == 0 {
+        web::extension_click(button.uuid, b.active_view());
+        return;
+    }
+    open_popup(b, button.uuid, button.popup, anchor);
+}
+
+fn open_popup(mut b : Browser, uuid : str, url : str, anchor : Rect) -> unit {
+    let scale : f32 = b.window.scale();
+    let w : f32 = 360.0;
+    let h : f32 = 240.0;
+    let view : u32 = web::create_view((w * scale) as u32, (h * scale) as u32, b.window.device_scale()) catch {
+        b.show_toast("Nie udało się otworzyć okienka dodatku.");
+        return;
+    };
+    b.extbar.popup_view = view;
+    b.extbar.popup_uuid = uuid;
+    b.extbar.has_frame = false;
+    b.extbar.popup_focused = true;
+    b.extbar.size_request = 0;
+    b.extbar.opened_at = window::time();
+    b.extbar.measured_at = 0.0;
+    place(b, anchor, w, h);
+    web::load(view, url);
+    web::set_visible(view, true);
+    web::set_focused(view, true);
+}
+
+// Puts the popup under `anchor`, its right edge at the anchor's, inside the window.
+fn place(mut b : Browser, anchor : Rect, w : f32, h : f32) -> unit {
+    let width : f32 = b.window.width();
+    let x : f32 = geom::max_f(geom::min_f(anchor.right() - w, width - w - 8.0), 8.0);
+    b.extbar.popup_rect = geom::rect(x, anchor.bottom() + 6.0, w, h);
+    b.dirty = true;
+}
+
+public fn close_popup(mut b : Browser) -> unit {
+    let view : u32 = b.extbar.popup_view;
+    if view == 0 {
+        return;
+    }
+    b.extbar.popup_view = 0;
+    b.extbar.popup_uuid = "";
+    b.extbar.popup_focused = false;
+    b.extbar.popup_pressed = false;
+    if b.extbar.has_frame {
+        b.extbar.popup_frame.destroy();
+        b.extbar.has_frame = false;
+    }
+    web::destroy_view(view);
+    b.dirty = true;
+}
+
+// Events of the popup's view; false for other views.
+public fn on_event(mut b : Browser, e : WebEvent) -> bool {
+    let view : u32 = b.extbar.popup_view;
+    if view == 0 or e.view != view {
+        return false;
+    }
+    let kind : i32 = e.kind;
+    if kind == web::FRAME_READY {
+        web::paint(view);
+        fetch_frame(b);
+        // Pages built by scripts get their size late, and some never report the
+        // end of loading (a request held open): measure now and then at first.
+        let now : f64 = window::time();
+        if now - b.extbar.opened_at < MEASURE_SECONDS and now - b.extbar.measured_at > MEASURE_EVERY
+            and (b.extbar.size_request == 0 or now - b.extbar.measured_at > 1.0) {
+            measure(b);
+        }
+    } elif kind == web::LOAD_FINISHED {
+        measure(b);
+    } elif kind == web::SCRIPT_RESULT and e.value as u32 == b.extbar.size_request {
+        b.extbar.size_request = 0;
+        resize(b, e.text);
+    } elif kind == web::CLOSE_REQUESTED {
+        close_popup(b);
+    } elif kind == web::CURSOR_CHANGED {
+        if contains(b, b.mouse_x, b.mouse_y) {
+            b.window.set_cursor(e.value as i32);
+        }
+    }
+    true
+}
+
+fn measure(mut b : Browser) -> unit {
+    b.extbar.measured_at = window::time();
+    b.extbar.size_request = web::eval(b.extbar.popup_view, POPUP_SIZE);
+}
+
+fn fetch_frame(mut b : Browser) -> unit {
+    let frame : Pixels = web::pixels(b.extbar.popup_view);
+    if frame.address == 0 or frame.width == 0 or frame.height == 0 {
+        return;
+    }
+    if not b.extbar.has_frame or b.extbar.popup_frame.width != frame.width or b.extbar.popup_frame.height != frame.height {
+        if b.extbar.has_frame {
+            b.extbar.popup_frame.destroy();
+        }
+        b.extbar.popup_frame = texture::create(frame.width, frame.height, texture::FORMAT_RGBA8) catch {
+            b.extbar.has_frame = false;
+            return;
+        };
+        b.extbar.has_frame = true;
+    }
+    b.extbar.popup_frame.write(0, 0, frame.width, frame.height, frame.address, frame.stride);
+    b.dirty = true;
+}
+
+// The page measured itself ("width height"): the popup takes that size.
+fn resize(mut b : Browser, size : str) -> unit {
+    let w : i64 = strings::parse_int(strings::before(size, " ")) ?? 0;
+    let h : i64 = strings::parse_int(strings::after(size, " ")) ?? 0;
+    if w <= 0 or h <= 0 {
+        return;
+    }
+    let width : f32 = geom::min_f(geom::max_f(w as f32, POPUP_MIN_W), POPUP_MAX_W);
+    let height : f32 = geom::min_f(geom::max_f(h as f32, POPUP_MIN_H), geom::min_f(POPUP_MAX_H, b.window.height() - 80.0));
+    let old : Rect = b.extbar.popup_rect;
+    if old.w == width and old.h == height {
+        return;
+    }
+    let anchor : Rect = geom::rect(old.right() - 1.0, old.y - 7.0, 1.0, 1.0);
+    place(b, anchor, width, height);
+    let scale : f32 = b.window.scale();
+    web::resize(b.extbar.popup_view, (width * scale) as u32, (height * scale) as u32, b.window.device_scale());
+}
+
+// --- input ---------------------------------------------------------------------------------
+
+public fn contains(b : Browser, x : f32, y : f32) -> bool = b.extbar.popup_view != 0 and b.extbar.popup_rect.contains(x, y);
+
+// The mouse moved: the popup gets it while over it (or while a press on it lasts).
+public fn mouse_move(mut b : Browser, x : f32, y : f32) -> bool {
+    if not contains(b, x, y) and not b.extbar.popup_pressed {
+        return false;
+    }
+    let r : Rect = b.extbar.popup_rect;
+    let s : f32 = b.window.scale();
+    web::mouse_move(b.extbar.popup_view, (x - r.x) * s, (y - r.y) * s);
+    true
+}
+
+// A press or release; true when the popup took it. A press outside closes it.
+public fn mouse_button(mut b : Browser, button : i32, pressed : bool, x : f32, y : f32) -> bool {
+    if b.extbar.popup_view == 0 {
+        return false;
+    }
+    let inside : bool = contains(b, x, y);
+    if pressed and not inside {
+        b.extbar.popup_focused = false;
+        return false;
+    }
+    if not pressed and not inside and not b.extbar.popup_pressed {
+        return false;
+    }
+    b.extbar.popup_pressed = pressed;
+    if pressed {
+        b.extbar.popup_focused = true;
+        web::set_focused(b.extbar.popup_view, true);
+    }
+    let r : Rect = b.extbar.popup_rect;
+    let s : f32 = b.window.scale();
+    web::mouse_button(b.extbar.popup_view, button, pressed, (x - r.x) * s, (y - r.y) * s);
+    true
+}
+
+public fn wheel(mut b : Browser, dx : f32, dy : f32, x : f32, y : f32) -> bool {
+    if not contains(b, x, y) {
+        return false;
+    }
+    let r : Rect = b.extbar.popup_rect;
+    let s : f32 = b.window.scale();
+    web::wheel(b.extbar.popup_view, dx * s, dy * s, (x - r.x) * s, (y - r.y) * s);
+    true
+}
+
+// Keys and text go to the popup once it was clicked (or just opened).
+public fn has_keyboard(b : Browser) -> bool = b.extbar.popup_view != 0 and b.extbar.popup_focused;
+

@@ -10,6 +10,7 @@ public extern fn lw_engine_shutdown() -> unit;
 public extern fn lw_engine_name() -> str;
 public extern fn lw_engine_last_error() -> str;
 public extern fn lw_engine_set_color_scheme(scheme : u32) -> unit;
+public extern fn lw_engine_set_page_fonts(sans : str, sans_len : usize, serif : str, serif_len : usize, mono : str, mono_len : usize, size : u32) -> unit;
 
 public extern fn lw_view_create(width : u32, height : u32, scale : f32) -> u32;
 public extern fn lw_view_destroy(view : u32) -> unit;
@@ -65,3 +66,11 @@ public extern fn lw_engine_limit_cookies(site : str, site_len : usize, max_secon
 
 // ABI 3: fills a saved login into the page (see lumi_engine.h).
 public extern fn lw_view_fill_login(view : u32, user : str, user_len : usize, password : str, password_len : usize) -> u32;
+
+// ABI 4: extensions (see lumi_engine.h, "extensions").
+public extern fn lw_engine_reload_extensions() -> unit;
+public extern fn lw_engine_extension_buttons(view : u32) -> str;
+public extern fn lw_engine_extension_click(uuid : str, uuid_len : usize, view : u32) -> unit;
+public extern fn lw_engine_extension_options_url(id : str, id_len : usize) -> str;
+public extern fn lw_engine_extension_commands() -> str;
+public extern fn lw_engine_extension_command(uuid : str, uuid_len : usize, name : str, name_len : usize, view : u32) -> unit;

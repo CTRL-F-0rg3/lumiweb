@@ -18,6 +18,7 @@
 //!
 //! Times are Unix seconds.
 
+pub mod addons;
 pub mod db;
 pub mod downloads;
 pub mod history;
@@ -136,6 +137,7 @@ pub unsafe extern "C" fn ldb_open(profile: *const u8, len: usize, wake: usize) -
         Ok(conn) => {
             CORE.with(|c| c.borrow_mut().db = Some(conn));
             downloads::start(dir.join("lumiweb.db"), wake);
+            addons::start(&dir, wake);
             1
         }
         Err(e) => {

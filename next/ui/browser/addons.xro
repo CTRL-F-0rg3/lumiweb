@@ -1,0 +1,483 @@
+// browser::addons — Firefox extensions from addons.mozilla.org (lumi://dodatki).
+//
+// The screen searches AMO (empty search: the recommended extensions), installs
+// what the user picks after showing what it asks for, and lists the installed
+// ones with a switch, their options page and removal.
+//
+// Searching, downloading and unpacking happen in lumicore's background thread
+// (native/lumicore/src/addons.rs): `tick` watches its change counter and picks up
+// results and finished installs. After every change to the extensions folder the
+// engine loads it again (web::reload_extensions) and the toolbar buttons are read
+// anew (extbar.xro).
+
+use import std::env;
+use import gfx::color;
+use import gfx::color::Color;
+use import gfx::geom;
+use import gfx::geom::Rect;
+use import gfx::window;
+use crate::browser::actions;
+use crate::browser::db;
+use crate::browser::extbar;
+use crate::browser::state::Browser;
+use crate::browser::strings;
+use crate::browser::text_field::TextField;
+use crate::browser::theme;
+use crate::browser::ui;
+use crate::browser::web;
+
+// The search starts this long after the last key press.
+const SEARCH_DELAY : f64 = 0.6;
+const ROW_H : f32 = 64.0;
+
+// An extension found on AMO.
+public struct Found {
+    public guid : str,
+    public slug : str,
+    public name : str,
+    public summary : str,
+    public detail : str,             // "★ 4.6 · 1,2 mln użytkowników · 1,4 MB · wersja 2.1"
+    public permissions : str,        // one per line (a list would make Found move-only)
+    public recommended : bool,
+    public installed : bool,
+}
+
+// An installed extension.
+public struct Installed {
+    public folder : str,
+    public id : str,
+    public name : str,
+    public version : str,
+    public description : str,
+    public enabled : bool,
+    public has_options : bool,
+}
+
+public struct Addons {
+    public found : [Found],
+    public installed : [Installed],
+    // lumicore's change counter when last read.
+    public changes : u32,
+    public status : u32,
+    public message : str,
+    // The search sent last, and when to send the next one (0 = nothing waits).
+    public searched : str,
+    public search_at : f64,
+    public started : bool,
+    // The found row whose permissions are being confirmed (-1 = none).
+    public confirm : i64,
+    // The installed folder asked to be removed (a second click removes it).
+    public remove_ask : str,
+    // The name being installed, for the message when it is done.
+    public installing : str,
+}
+
+public fn new() -> Addons = Addons {
+    found: [], installed: [], changes: 0, status: db::ADDONS_IDLE, message: "", searched: "",
+    search_at: 0.0, started: false, confirm: -1, remove_ask: "", installing: "",
+};
+
+// The language AMO answers in ("pl"), from the usual locale variable.
+fn language() -> str {
+    let lang : str = env::var("LANG") ?? "";
+    if lang.len() >= 2 and lang != "C" and lang != "POSIX" { lang[0..2] } else { "pl" }
+}
+
+// --- data ---------------------------------------------------------------------------------
+
+// The screen was shown or its search box changed.
+public fn refresh(mut b : Browser) -> unit {
+    load_installed(b);
+    if not b.addons.started {
+        b.addons.started = true;
+        search_now(b);
+        return;
+    }
+    if b.query.text != b.addons.searched {
+        b.addons.search_at = window::time() + SEARCH_DELAY;
+    }
+}
+
+fn search_now(mut b : Browser) -> unit {
+    let query : str = strings::trim(b.query.text);
+    b.addons.searched = b.query.text;
+    b.addons.search_at = 0.0;
+    b.addons.confirm = -1;
+    db::addons_search(query, language());
+    b.dirty = true;
+}
+
+// Each loop turn: a waiting search, and news from lumicore.
+public fn tick(mut b : Browser) -> unit {
+    if b.addons.search_at > 0.0 and window::time() >= b.addons.search_at {
+        search_now(b);
+    }
+    let changes : u32 = db::addons_changes();
+    if changes == b.addons.changes {
+        return;
+    }
+    b.addons.changes = changes;
+    b.addons.status = db::addons_status();
+    b.addons.message = db::addons_message();
+    if b.addons.status == db::ADDONS_INSTALLED and b.addons.installing.len() > 0 {
+        let name : str = b.addons.installing;
+        b.addons.installing = "";
+        extensions_changed(b);
+        b.show_toast(f"Zainstalowano dodatek {name}");
+    } elif b.addons.status == db::ADDONS_FAILED and b.addons.installing.len() > 0 {
+        b.addons.installing = "";
+        b.show_toast(f"Nie udało się zainstalować: {b.addons.message}");
+    }
+    load_found(b);
+    b.dirty = true;
+}
+
+// The extensions folder changed: the engine and the toolbar learn of it.
+fn extensions_changed(mut b : Browser) -> unit {
+    web::reload_extensions();
+    extbar::invalidate(b);
+    load_installed(b);
+}
+
+fn load_found(mut b : Browser) -> unit {
+    let rows : db::Rows = db::addons_results();
+    let mut found : [Found] = [];
+    for r in 0..rows.count {
+        let users : i64 = rows.int(r, 4);
+        let size : i64 = rows.int(r, 7);
+        let detail : str = f"★ {rows.text(r, 5)} · {users_text(users)} · {strings::size(size)} · wersja {rows.text(r, 6)}";
+        found.push(Found {
+            guid: rows.text(r, 0),
+            slug: rows.text(r, 1),
+            name: rows.text(r, 2),
+            summary: rows.text(r, 3),
+            detail,
+            permissions: rows.text(r, 8),
+            recommended: rows.int(r, 9) == 1,
+            installed: rows.int(r, 10) == 1,
+        });
+    }
+    rows.free();
+    b.addons.found = found;
+}
+
+fn load_installed(mut b : Browser) -> unit {
+    let rows : db::Rows = db::addons_installed();
+    let mut list : [Installed] = [];
+    for r in 0..rows.count {
+        list.push(Installed {
+            folder: rows.text(r, 0),
+            id: rows.text(r, 1),
+            name: rows.text(r, 2),
+            version: rows.text(r, 3),
+            description: rows.text(r, 4),
+            enabled: rows.int(r, 5) == 1,
+            has_options: rows.text(r, 7).len() > 0,
+        });
+    }
+    rows.free();
+    b.addons.installed = list;
+}
+
+// "1,2 mln użytkowników", "35 tys. użytkowników", "800 użytkowników".
+fn users_text(n : i64) -> str {
+    if n >= 1000000 {
+        let tenths : i64 = n / 100000;
+        return f"{tenths / 10},{tenths % 10} mln użytkowników";
+    }
+    if n >= 1000 { return f"{n / 1000} tys. użytkowników"; }
+    f"{n} {strings::plural(n, "użytkownik", "użytkowników", "użytkowników")}"
+}
+
+const ALL_SITES : str = "Dostęp do Twoich danych na wszystkich stronach";
+// Sites listed by name before "and N others".
+const SITES_LISTED : usize = 3;
+
+// What a manifest permission lets the extension do, as Firefox explains it.
+// Permissions that need no warning, and site patterns (see `site_of`), give "".
+fn permission_text(p : str) -> str {
+    if p == "<all_urls>" { return ALL_SITES; }
+    if p == "tabs" { return "Dostęp do kart przeglądarki"; }
+    if p == "history" { return "Dostęp do historii przeglądania"; }
+    if p == "bookmarks" { return "Odczyt i zmiana zakładek"; }
+    if p == "downloads" { return "Pobieranie plików oraz odczyt i zmiana historii pobierania"; }
+    if p == "clipboardWrite" { return "Wpisywanie danych do schowka"; }
+    if p == "clipboardRead" { return "Odczyt danych ze schowka"; }
+    if p == "notifications" { return "Wyświetlanie powiadomień"; }
+    if p == "webNavigation" { return "Dostęp do aktywności przeglądarki podczas nawigacji"; }
+    if p == "webRequest" or p == "webRequestBlocking" or p == "declarativeNetRequest" {
+        return "Blokowanie i zmiana treści na stronach";
+    }
+    if p == "privacy" { return "Odczyt i zmiana ustawień prywatności"; }
+    if p == "cookies" { return "Odczyt i zmiana ciasteczek"; }
+    if p == "management" { return "Kontrola innych dodatków"; }
+    if p == "nativeMessaging" { return "Komunikacja z programami spoza przeglądarki"; }
+    ""
+}
+
+// The site a host pattern names ("*://*.example.com/*" → "example.com"), "*" for
+// every site, "" when `p` is no host pattern.
+fn site_of(p : str) -> str {
+    if not strings::contains(p, "://") {
+        return "";
+    }
+    let host : str = strings::before(strings::after(p, "://"), "/");
+    if host == "*" or host.len() == 0 { return "*"; }
+    if strings::starts_with(host, "*.") { host[2..host.len()] } else { host }
+}
+
+fn has(list : [str], text : str) -> bool {
+    for k in 0..list.len() {
+        if list[k] == text { return true; }
+    }
+    false
+}
+
+// The lines of the install confirmation, each once: access to every site covers
+// single sites; a long list of sites is shortened.
+fn warnings(lines : str) -> [str] {
+    let permissions : [str] = strings::lines(lines);
+    let mut list : [str] = [];
+    let mut sites : [str] = [];
+    let mut all_sites : bool = false;
+    for k in 0..permissions.len() {
+        let site : str = site_of(permissions[k]);
+        if site == "*" {
+            all_sites = true;
+        } elif site.len() > 0 {
+            if not has(sites, site) { sites.push(site); }
+        } else {
+            let text : str = permission_text(permissions[k]);
+            if text == ALL_SITES {
+                all_sites = true;
+            } elif text.len() > 0 and not has(list, text) {
+                list.push(text);
+            }
+        }
+    }
+    let mut out : [str] = [];
+    if all_sites {
+        out.push(ALL_SITES);
+    } else {
+        let n : usize = sites.len();
+        let shown : usize = if n > SITES_LISTED + 1 { SITES_LISTED } else { n };
+        for k in 0..shown {
+            out.push(f"Dostęp do Twoich danych na stronie {sites[k]}");
+        }
+        if n > shown {
+            let rest : i64 = (n - shown) as i64;
+            out.push(f"…i na {rest} {strings::plural(rest, "innej stronie", "innych stronach", "innych stronach")}");
+        }
+    }
+    for k in 0..list.len() {
+        out.push(list[k]);
+    }
+    out
+}
+
+// --- commands -------------------------------------------------------------------------------
+
+// "Dodaj": shows what the extension asks for.
+public fn ask_install(mut b : Browser, row : i64) -> unit {
+    if row < 0 or row as usize >= b.addons.found.len() {
+        return;
+    }
+    b.addons.confirm = if b.addons.confirm == row { -1 } else { row };
+}
+
+public fn install(mut b : Browser, row : i64) -> unit {
+    b.addons.confirm = -1;
+    if row < 0 or row as usize >= b.addons.found.len() or b.addons.installing.len() > 0 {
+        return;
+    }
+    let f : Found = b.addons.found[row as usize];
+    b.addons.installing = f.name;
+    db::addon_install(f.guid);
+}
+
+public fn cancel(mut b : Browser) -> unit {
+    b.addons.confirm = -1;
+    b.addons.remove_ask = "";
+}
+
+// The extension's page on AMO, in a new tab.
+public fn open_page(mut b : Browser, row : i64) -> unit {
+    if row < 0 or row as usize >= b.addons.found.len() {
+        return;
+    }
+    let slug : str = b.addons.found[row as usize].slug;
+    b.open_tab(f"https://addons.mozilla.org/{language()}/firefox/addon/{slug}/");
+}
+
+// Switches installed row `row` on or off.
+public fn set_enabled(mut b : Browser, row : i64, on : bool) -> unit {
+    if row < 0 or row as usize >= b.addons.installed.len() {
+        return;
+    }
+    let folder : str = b.addons.installed[row as usize].folder;
+    db::addon_set_enabled(folder, on);
+    extensions_changed(b);
+}
+
+// First click asks, the second removes.
+public fn remove(mut b : Browser, row : i64) -> unit {
+    if row < 0 or row as usize >= b.addons.installed.len() {
+        return;
+    }
+    let item : Installed = b.addons.installed[row as usize];
+    if b.addons.remove_ask != item.folder {
+        b.addons.remove_ask = item.folder;
+        return;
+    }
+    b.addons.remove_ask = "";
+    db::addon_remove(item.folder);
+    extensions_changed(b);
+    load_found(b);
+    b.show_toast(f"Usunięto dodatek {item.name}");
+}
+
+public fn options(mut b : Browser, row : i64) -> unit {
+    if row < 0 or row as usize >= b.addons.installed.len() {
+        return;
+    }
+    let item : Installed = b.addons.installed[row as usize];
+    let url : str = web::extension_options_url(item.id);
+    if url.len() == 0 {
+        b.show_toast(if item.enabled { "Ten dodatek nie ma ustawień." } else { "Najpierw włącz dodatek." });
+        return;
+    }
+    b.open_tab(url);
+}
+
+// --- the screen -------------------------------------------------------------------------------
+
+public fn draw(mut b : Browser, column : Rect, top : f32) -> f32 {
+    let x : f32 = column.x;
+    let w : f32 = column.w;
+    let mut y : f32 = top + 22.0;
+    ui::heading(b, x, y, "Dodatki");
+    y += 22.0;
+    b.canvas.text(theme::FONT_UI, "Rozszerzenia Firefoksa z addons.mozilla.org. Większość prostych dodatków działa; część API Firefoksa jeszcze nie.",
+        x, y + 12.0, theme::SMALL_FONT_SIZE, theme::text_dim());
+    y += 30.0;
+    let field : str = b.query.text;
+    let query_field : TextField = b.query;
+    ui::text_input(b, geom::rect(x, y, w, 34.0), query_field, "Szukaj dodatków (np. Dark Reader, uBlock Origin)…",
+        actions::FOCUS_QUERY, 0);
+    y += 46.0;
+
+    y = draw_installed(b, x, y, w);
+
+    let status : u32 = b.addons.status;
+    let title : str = if strings::trim(field).len() == 0 { "Polecane" } else { "Wyniki wyszukiwania" };
+    ui::heading(b, x, y + 10.0, title);
+    y += 34.0;
+    if status == db::ADDONS_SEARCHING {
+        b.canvas.text(theme::FONT_UI, "Szukam…", x, y + 10.0, theme::FONT_SIZE, theme::text_dim());
+        return y + 30.0;
+    }
+    if status == db::ADDONS_INSTALLING {
+        b.canvas.text(theme::FONT_UI, f"Instaluję {b.addons.installing}…", x, y + 10.0, theme::FONT_SIZE, theme::accent());
+        y += 28.0;
+    } elif status == db::ADDONS_FAILED and b.addons.message.len() > 0 {
+        let message : str = b.addons.message;
+        b.canvas.text(theme::FONT_UI, message, x, y + 10.0, theme::FONT_SIZE, theme::warning());
+        y += 28.0;
+    }
+    let count : usize = b.addons.found.len();
+    if count == 0 {
+        b.canvas.text(theme::FONT_UI, "Nic nie znaleziono.", x, y + 10.0, theme::FONT_SIZE, theme::text_dim());
+        return y + 30.0;
+    }
+    let visible : Rect = b.content_rect();
+    for k in 0..count {
+        let f : Found = b.addons.found[k];
+        if y + ROW_H >= visible.y and y <= visible.bottom() {
+            draw_found(b, k, f, geom::rect(x - 10.0, y, w + 20.0, ROW_H - 6.0));
+        }
+        y += ROW_H;
+        if b.addons.confirm == k as i64 {
+            y = draw_confirm(b, k, f, x + 14.0, y, w - 14.0);
+        }
+    }
+    y
+}
+
+fn draw_installed(mut b : Browser, x : f32, top : f32, w : f32) -> f32 {
+    let n : usize = b.addons.installed.len();
+    if n == 0 {
+        return top;
+    }
+    let mut y : f32 = top;
+    ui::heading(b, x, y + 10.0, f"Zainstalowane ({n})");
+    y += 34.0;
+    for k in 0..n {
+        let item : Installed = b.addons.installed[k];
+        let r : Rect = geom::rect(x - 10.0, y, w + 20.0, ROW_H - 6.0);
+        let arg : i64 = k as i64;
+        ui::row(b, r, actions::NONE, arg, 0);
+        let remove_label : str = if b.addons.remove_ask == item.folder { "Na pewno usunąć?" } else { "Usuń" };
+        let remove_w : f32 = ui::button_width(b, remove_label);
+        let options_w : f32 = ui::button_width(b, "Opcje");
+        let by : f32 = r.y + (r.h - 28.0) / 2.0;
+        let remove_x : f32 = r.right() - 12.0 - remove_w;
+        let options_x : f32 = remove_x - 8.0 - options_w;
+        let switch_x : f32 = options_x - 10.0 - 44.0;
+        let text_w : f32 = switch_x - r.x - 24.0;
+        let name_color : Color = if item.enabled { theme::text() } else { theme::text_dim() };
+        ui::label(b, geom::rect(r.x + 12.0, r.y + 5.0, text_w, 22.0), f"{item.name}  {item.version}", theme::FONT_SIZE, name_color);
+        ui::label(b, geom::rect(r.x + 12.0, r.y + 27.0, text_w, 18.0), item.description, theme::SMALL_FONT_SIZE, theme::text_dim());
+        ui::switch(b, geom::rect(switch_x, by, 44.0, 28.0), item.enabled, actions::ADDON_ENABLE, actions::pack(arg, 0));
+        if item.has_options {
+            ui::button(b, geom::rect(options_x, by, options_w, 28.0), "Opcje", actions::ADDON_OPTIONS, arg, false);
+        }
+        ui::button(b, geom::rect(remove_x, by, remove_w, 28.0), remove_label, actions::ADDON_REMOVE, arg, false);
+        y += ROW_H;
+    }
+    y + 10.0
+}
+
+fn draw_found(mut b : Browser, k : usize, f : Found, r : Rect) -> unit {
+    let arg : i64 = k as i64;
+    ui::row(b, r, actions::ADDON_PAGE, arg, 0);
+    let label : str = if f.installed { "Zainstalowany" } else { "Dodaj" };
+    let bw : f32 = ui::button_width(b, label);
+    let by : f32 = r.y + (r.h - 28.0) / 2.0;
+    let bx : f32 = r.right() - 12.0 - bw;
+    let text_w : f32 = bx - r.x - 24.0;
+    let name : str = if f.recommended { f"{f.name}  ·  polecany" } else { f.name };
+    ui::label(b, geom::rect(r.x + 12.0, r.y + 3.0, text_w, 22.0), name, theme::FONT_SIZE, theme::text());
+    ui::label(b, geom::rect(r.x + 12.0, r.y + 22.0, text_w, 18.0), f.summary, theme::SMALL_FONT_SIZE, theme::text_dim());
+    ui::label(b, geom::rect(r.x + 12.0, r.y + 39.0, text_w, 16.0), f.detail, theme::SMALL_FONT_SIZE - 1.0, theme::text_dim());
+    if f.installed {
+        ui::button(b, geom::rect(bx, by, bw, 28.0), label, actions::NONE, arg, false);
+    } else {
+        ui::button(b, geom::rect(bx, by, bw, 28.0), label, actions::ADDON_INSTALL_ASK, arg, true);
+    }
+}
+
+// The confirmation under a found row: what the extension may do, and the buttons.
+fn draw_confirm(mut b : Browser, k : usize, f : Found, x : f32, top : f32, w : f32) -> f32 {
+    let lines : [str] = warnings(f.permissions);
+    let n : usize = lines.len();
+    let h : f32 = 64.0 + 20.0 * n as f32 + if n == 0 { 20.0 } else { 0.0 };
+    b.canvas.fill(geom::rect(x - 6.0, top, w, h), 10.0, color::faded(theme::surface_hover(), 0.7));
+    let mut y : f32 = top + 10.0;
+    b.canvas.text(theme::FONT_UI, f"Dodać {f.name}? Ten dodatek będzie mógł:", x + 6.0, y + 12.0, theme::FONT_SIZE, theme::text());
+    y += 26.0;
+    if n == 0 {
+        b.canvas.text(theme::FONT_UI, "nie prosi o żadne szczególne uprawnienia.", x + 18.0, y + 10.0, theme::SMALL_FONT_SIZE, theme::text_dim());
+        y += 20.0;
+    }
+    for i in 0..n {
+        b.canvas.text(theme::FONT_UI, f"•  {lines[i]}", x + 12.0, y + 10.0, theme::SMALL_FONT_SIZE, theme::text_dim());
+        y += 20.0;
+    }
+    let arg : i64 = k as i64;
+    let ok_w : f32 = ui::button_width(b, "Zainstaluj");
+    let cancel_w : f32 = ui::button_width(b, "Anuluj");
+    let by : f32 = top + h - 38.0;
+    ui::button(b, geom::rect(x + w - 16.0 - ok_w, by, ok_w, 28.0), "Zainstaluj", actions::ADDON_INSTALL, arg, true);
+    ui::button(b, geom::rect(x + w - 24.0 - ok_w - cancel_w, by, cancel_w, 28.0), "Anuluj", actions::ADDON_CANCEL, 0, false);
+    top + h + 10.0
+}

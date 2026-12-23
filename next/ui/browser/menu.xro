@@ -203,11 +203,27 @@ public fn logins(mut b : Browser) -> unit {
     add(b, "Zarządzaj hasłami…", actions::OPEN_PASSWORDS, 0);
 }
 
+// The puzzle button's menu: every extension with a button, then the add-ons screen.
+public fn extensions(mut b : Browser) -> unit {
+    start(b);
+    let n : usize = b.extbar.buttons.len();
+    for k in 0..n {
+        let title : str = b.extbar.buttons[k].title;
+        let badge : str = b.extbar.buttons[k].badge;
+        add(b, if badge.len() > 0 { f"{title}  ({badge})" } else { title }, actions::EXT_CLICK, k as i64);
+    }
+    separator(b);
+    add(b, "Zarządzaj dodatkami…", actions::OPEN_ADDONS, 0);
+}
+
 // The menu of the sidebar's bottom tile.
 public fn main(mut b : Browser) -> unit {
     let pinned : bool = b.sidebar.pinned;
     let low : bool = b.power.low;
     start(b);
+    add_command(b, actions::OPEN_SETTINGS, 0);
+    add_command(b, actions::OPEN_ADDONS, 0);
+    separator(b);
     add_command(b, actions::OPEN_HISTORY, 0);
     add_command(b, actions::OPEN_DOWNLOADS, 0);
     add_command(b, actions::OPEN_NOTES, 0);

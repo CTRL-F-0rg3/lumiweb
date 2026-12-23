@@ -17,6 +17,7 @@ mod event;
 mod font;
 mod gpu;
 mod images;
+mod palette;
 mod slab;
 mod window;
 
@@ -281,7 +282,22 @@ pub extern "C" fn lg_window_width(window: u32) -> u32 { with_window(window, |w| 
 #[no_mangle]
 pub extern "C" fn lg_window_height(window: u32) -> u32 { with_window(window, |w| w.window.inner_size().height) }
 #[no_mangle]
-pub extern "C" fn lg_window_scale(window: u32) -> f32 { with_window(window, |w| w.window.scale_factor() as f32) }
+pub extern "C" fn lg_window_scale(window: u32) -> f32 { with_window(window, |w| w.scale()) }
+/// The system's own scale factor, without the zoom of `lg_window_set_zoom` (for
+/// content that has a zoom of its own, like web pages).
+#[no_mangle]
+pub extern "C" fn lg_window_device_scale(window: u32) -> f32 { with_window(window, |w| w.window.scale_factor() as f32) }
+/// Zooms everything drawn in the window and every logical coordinate (events,
+/// sizes) by `zoom` (clamped to 0.5–3); 1 = the system's scale only.
+#[no_mangle]
+pub extern "C" fn lg_window_set_zoom(window: u32, zoom: f32) {
+    with(|s| {
+        if let Some(slot) = s.app.windows.get_mut(window) {
+            slot.zoom = if zoom.is_finite() { zoom.clamp(0.5, 3.0) } else { 1.0 };
+            slot.window.request_redraw();
+        }
+    })
+}
 /// Refresh rate of the monitor the window is on, in Hz (60 when unknown).
 #[no_mangle]
 pub extern "C" fn lg_window_refresh_hz(window: u32) -> f32 {
@@ -458,7 +474,7 @@ pub extern "C" fn lg_frame_begin(window: u32, r: f32, g: f32, b: f32, a: f32) ->
     with(|s| {
         let time = s.start.elapsed().as_secs_f32();
         let (Some(gpu), Some(slot)) = (s.app.gpu.as_ref(), s.app.windows.get_mut(window)) else { return 0 };
-        let scale = slot.window.scale_factor() as f32;
+        let scale = slot.scale();
         let clear = wgpu::Color { r: (r * a) as f64, g: (g * a) as f64, b: (b * a) as f64, a: a as f64 };
         gpu.begin_frame(&mut slot.target, clear, time, scale) as u32
     })

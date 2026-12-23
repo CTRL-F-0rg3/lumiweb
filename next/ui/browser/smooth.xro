@@ -7,11 +7,13 @@
 // Touchpads already send small pixel steps: those go straight through.
 //
 // A target is where the wheel was: the page (to the engine, at the mouse position),
-// the sidebar, a LumiWeb screen or the reader. Turning the wheel over another target
+// the sidebar, a LumiWeb screen, the reader or the settings panel. Turning the wheel over another target
 // first finishes the previous one.
 
+use crate::browser::prefs;
 use crate::browser::reader;
 use crate::browser::screens;
+use crate::browser::settings;
 use crate::browser::sidebar;
 use crate::browser::state::Browser;
 use crate::browser::web;
@@ -23,6 +25,7 @@ public const TARGET_PAGE : i32 = 1;
 public const TARGET_SIDEBAR : i32 = 2;
 public const TARGET_SCREEN : i32 = 3;
 public const TARGET_READER : i32 = 4;
+public const TARGET_SETTINGS : i32 = 5;   // the settings panel
 
 // Time constant of the easing: about 3× this to settle (≈ 150 ms, like Firefox).
 const TAU : f32 = 0.05;
@@ -46,7 +49,8 @@ public fn wheel(mut b : Browser, target : i32, dx : f32, dy : f32, lines : bool,
     if b.smooth.target != target {
         finish(b);
     }
-    if not lines {
+    // Touchpads, and everything when smooth scrolling is off in the settings.
+    if not lines or not prefs::on(b, prefs::P_SMOOTH) {
         apply(b, target, dx, dy, at_x, at_y);
         return;
     }
@@ -108,6 +112,8 @@ fn apply(mut b : Browser, target : i32, dx : f32, dy : f32, at_x : f32, at_y : f
         screens::scroll_by(b, dy);
     } elif target == TARGET_READER {
         reader::scroll_by(b, dy);
+    } elif target == TARGET_SETTINGS {
+        settings::scroll_by(b, dy);
     }
 }
 

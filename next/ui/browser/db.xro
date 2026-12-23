@@ -102,6 +102,8 @@ public fn downloads_list() -> Rows = rows(data::ldb_downloads_list());
 
 public fn setting(key : str, default : i64) -> i64 = data::ldb_setting_get(key, key.len(), default);
 public fn set_setting(key : str, value : i64) -> unit { data::ldb_setting_set(key, key.len(), value); }
+public fn text_setting(key : str, default : str) -> str = f"{data::ldb_setting_text_get(key, key.len(), default, default.len())}";
+public fn set_text_setting(key : str, value : str) -> unit { data::ldb_setting_text_set(key, key.len(), value, value.len()); }
 
 // --- session snapshots -------------------------------------------------------------------
 
@@ -157,3 +159,26 @@ public fn pw_list(query : str) -> Rows = rows(data::ldb_pw_list(query, query.len
 public fn pw_password(id : i64) -> str = f"{data::ldb_pw_password(id)}";
 public fn pw_generate(len : u32) -> str = f"{data::ldb_pw_generate(len)}";
 public fn pw_reset() -> unit { data::ldb_pw_reset(); }
+
+// --- Firefox extensions (addons.mozilla.org) ---------------------------------------------
+
+public const ADDONS_IDLE : u32 = 0;
+public const ADDONS_SEARCHING : u32 = 1;
+public const ADDONS_INSTALLING : u32 = 2;
+public const ADDONS_INSTALLED : u32 = 3;
+public const ADDONS_FAILED : u32 = 4;
+
+// Starts a search ("" = the recommended extensions); results come in the background.
+public fn addons_search(query : str, language : str) -> unit { data::ldb_addons_search(query, query.len(), language, language.len()); }
+// Columns: 0 guid, 1 slug, 2 name, 3 summary, 4 daily users, 5 rating, 6 version,
+// 7 size, 8 permissions (one per line), 9 recommended, 10 installed.
+public fn addons_results() -> Rows = rows(data::ldb_addons_results());
+public fn addons_changes() -> u32 = data::ldb_addons_changes();
+public fn addons_status() -> u32 = data::ldb_addons_status();
+public fn addons_message() -> str = f"{data::ldb_addons_message()}";
+public fn addon_install(guid : str) -> unit { data::ldb_addon_install(guid, guid.len()); }
+// Columns: 0 folder, 1 id, 2 name, 3 version, 4 description, 5 enabled, 6 icon file,
+// 7 options page, 8 AMO slug.
+public fn addons_installed() -> Rows = rows(data::ldb_addons_installed());
+public fn addon_set_enabled(folder : str, on : bool) -> unit { data::ldb_addon_set_enabled(folder, folder.len(), if on { 1 } else { 0 }); }
+public fn addon_remove(folder : str) -> unit { data::ldb_addon_remove(folder, folder.len()); }

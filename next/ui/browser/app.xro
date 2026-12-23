@@ -5,6 +5,8 @@ use import lumigfx;
 use import gfx::window;
 use import gfx::window::Event;
 use crate::browser::actions;
+use crate::browser::addons;
+use crate::browser::extbar;
 use crate::browser::cookies;
 use crate::browser::db;
 use crate::browser::downloads;
@@ -41,7 +43,6 @@ public fn run() -> unit ! str {
     let win : window::Window = window::open("LumiWeb", WINDOW_WIDTH, WINDOW_HEIGHT,
         window::UNDECORATED | window::TRANSPARENT)?;
     let engine_name : str = web::init(lumigfx::lg_wake_callback(), state::profile_dir())?;
-    web::set_color_scheme(theme::PAGE_SCHEME);
     player::init(lumigfx::lg_wake_callback());
     update::init(lumigfx::lg_wake_callback());
     // History, site settings, notes and downloads (SQLite in the profile folder).
@@ -122,6 +123,8 @@ public fn run() -> unit ! str {
         power::tick(b);
         sessions::tick(b);
         cookies::tick(b);
+        addons::tick(b);
+        extbar::update(b);
         if b.toast_until > 0.0 and window::time() >= b.toast_until {
             b.toast_until = 0.0;
             b.dirty = true;

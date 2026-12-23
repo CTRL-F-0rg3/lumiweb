@@ -4,8 +4,9 @@
 //!
 //! <https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/declarativeNetRequest>
 //!
-//! Only static rulesets (`declarative_net_request.rule_resources` with
-//! `"enabled": true`) are loaded for now; header modification is not supported.
+//! Static rulesets (`declarative_net_request.rule_resources` with `"enabled": true`)
+//! are one RuleSet; dynamic and session rules (`updateDynamicRules`…) another, kept
+//! by `Host` (lib.rs); `decide_among` asks both. Header modification is not supported.
 //!
 //! Rule sets reach tens of thousands of rules, so rules are indexed by the domain
 //! they are about (`requestDomains`, or the `||domain^` start of `urlFilter`): a
@@ -206,15 +207,21 @@ impl RuleSet {
     /// rules were added; rules this implementation cannot honour are skipped.
     pub fn add_json(&mut self, json: &str, extension_base: &str) -> Result<usize, String> {
         let raw: Vec<serde_json::Value> = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        Ok(self.add_values(&raw, extension_base))
+    }
+
+    /// Adds rules given as JSON values (dynamic and session rules). Returns how
+    /// many were added.
+    pub fn add_values(&mut self, raw: &[serde_json::Value], extension_base: &str) -> usize {
         let mut added = 0;
         for value in raw {
-            let Ok(rule) = serde_json::from_value::<RawRule>(value) else { continue };
+            let Ok(rule) = serde_json::from_value::<RawRule>(value.clone()) else { continue };
             if let Some(rule) = compile(rule, extension_base) {
                 self.insert(rule);
                 added += 1;
             }
         }
-        Ok(added)
+        added
     }
 
     fn insert(&mut self, rule: Rule) {
@@ -242,7 +249,12 @@ impl RuleSet {
     /// Decides about one request: the matching rule with the highest priority wins
     /// (at equal priority: allow, allowAllRequests, block, upgradeScheme, redirect).
     pub fn decide(&self, request: &Request) -> Decision {
-        let Some(host) = request.url.host_str() else { return Decision::Continue };
+        decide_among(&[self], request)
+    }
+
+    /// The winning rule of this set for `request`, if any.
+    fn best(&self, request: &Request) -> Option<&Rule> {
+        let host = request.url.host_str()?;
         let host = host.to_ascii_lowercase();
         let href = request.url.as_str();
         let lower = href.to_ascii_lowercase();
@@ -281,23 +293,37 @@ impl RuleSet {
             }
         }
         self.generic.iter().for_each(|&i| consider(i));
+        best
+    }
+}
 
-        let Some(rule) = best else { return Decision::Continue };
-        match rule.action {
-            ActionKind::Allow => Decision::Continue,
-            ActionKind::AllowAllRequests => Decision::AllowAll,
-            ActionKind::Block => Decision::Block,
-            ActionKind::UpgradeScheme => {
-                if request.url.scheme() == "http" {
-                    let mut upgraded = request.url.clone();
-                    let _ = upgraded.set_scheme("https");
-                    Decision::Redirect(upgraded)
-                } else {
-                    Decision::Continue
-                }
+/// Decides about one request with several rule sets (static, dynamic): the best
+/// rule of all wins, by the same order as within one set.
+pub fn decide_among(sets: &[&RuleSet], request: &Request) -> Decision {
+    let mut best: Option<&Rule> = None;
+    for set in sets {
+        if let Some(rule) = set.best(request) {
+            if best.is_none_or(|current| (rule.priority, rule.action) > (current.priority, current.action)) {
+                best = Some(rule);
             }
-            ActionKind::Redirect => rule.redirect_target(href).map(Decision::Redirect).unwrap_or(Decision::Continue),
         }
+    }
+    let Some(rule) = best else { return Decision::Continue };
+    let href = request.url.as_str();
+    match rule.action {
+        ActionKind::Allow => Decision::Continue,
+        ActionKind::AllowAllRequests => Decision::AllowAll,
+        ActionKind::Block => Decision::Block,
+        ActionKind::UpgradeScheme => {
+            if request.url.scheme() == "http" {
+                let mut upgraded = request.url.clone();
+                let _ = upgraded.set_scheme("https");
+                Decision::Redirect(upgraded)
+            } else {
+                Decision::Continue
+            }
+        }
+        ActionKind::Redirect => rule.redirect_target(href).map(Decision::Redirect).unwrap_or(Decision::Continue),
     }
 }
 

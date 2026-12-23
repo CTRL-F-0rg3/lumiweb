@@ -17,6 +17,10 @@ use import gfx::texture::Texture;
 use import gfx::window;
 use import gfx::window::Window;
 use crate::browser::address;
+use crate::browser::addons;
+use crate::browser::addons::Addons;
+use crate::browser::extbar;
+use crate::browser::extbar::ExtBar;
 use crate::browser::db;
 use crate::browser::cookies;
 use crate::browser::cookies::Cookies;
@@ -41,6 +45,11 @@ use crate::browser::notes;
 use crate::browser::notes::Notes;
 use crate::browser::power;
 use crate::browser::power::Power;
+use crate::browser::prefs;
+use crate::browser::prefs::Prefs;
+use crate::browser::settings;
+use crate::browser::settings::SettingsPanel;
+use crate::browser::theme;
 use crate::browser::prompt;
 use crate::browser::prompt::Prompt;
 use crate::browser::reader;
@@ -130,6 +139,12 @@ public struct Browser {
     public cookies : Cookies,
     public passwords : Passwords,
     public power : Power,
+    // Browser-wide settings (browser/prefs.xro) and their panel (browser/settings.xro).
+    public prefs : Prefs,
+    public settings : SettingsPanel,
+    // Firefox extensions: the add-ons screen and the address bar's buttons.
+    public addons : Addons,
+    public extbar : ExtBar,
     // Scrolling of LumiWeb's screens (browser/screens.xro).
     public screen_scroll : f32,
     public screen_content_h : f32,
@@ -150,10 +165,7 @@ public struct Browser {
 
 public fn new(win : Window, engine_name : str) -> Browser ! str {
     let mut canvas : Canvas = Canvas::new(win)?;
-    let mut font : Font = text::load_system("sans-serif", 400)?;
-    font.add_fallback("Noto Sans");
-    font.add_fallback("Noto Sans CJK JP");
-    canvas.add_font(font);           // index theme::FONT_UI
+    canvas.add_font(ui_font("")?);   // index theme::FONT_UI; prefs::load sets the chosen one
     let mut b : Browser = Browser {
         window: win,
         canvas,
@@ -197,6 +209,10 @@ public fn new(win : Window, engine_name : str) -> Browser ! str {
         cookies: cookies::new(),
         passwords: passwords::new(),
         power: power::new(),
+        prefs: prefs::new(),
+        settings: settings::new(),
+        addons: addons::new(),
+        extbar: extbar::new(),
         screen_scroll: 0.0,
         screen_content_h: 0.0,
         video_controls_until: 0.0,
@@ -208,12 +224,26 @@ public fn new(win : Window, engine_name : str) -> Browser ! str {
         update_asked: false,
         update_checked_at: -1.0,
     };
+    prefs::load(b);
+    if prefs::text(b, prefs::T_UI_FONT).len() > 0 {
+        b.reload_ui_font();
+    }
     keys::load(b);
     sessions::load(b);
     cookies::load(b);
     power::load(b);
     passwords::load(b);
     b
+}
+
+// The interface font: `name` ("" = the system's sans-serif) with fallbacks for
+// letters it lacks.
+fn ui_font(name : str) -> Font ! str {
+    let family : str = if name.len() > 0 { name } else { "sans-serif" };
+    let mut font : Font = text::load_system(family, 400)?;
+    font.add_fallback("Noto Sans");
+    font.add_fallback("Noto Sans CJK JP");
+    font
 }
 
 // Where the engine keeps cookies and storage, and lumicore its database.
@@ -229,7 +259,8 @@ public fn profile_dir() -> str {
 
 impl Browser {
     public fn layout(self) -> Layout = layout::compute(self.window.width(), self.window.height(),
-        sidebar::content_left(self.sidebar.pinned), self.tabs.len() > 0 and self.tabs[self.active].logins > 0);
+        sidebar::content_left(self.sidebar.pinned), self.tabs.len() > 0 and self.tabs[self.active].logins > 0,
+        extbar::slots(self));
 
     // Where pages and screens are drawn.
     public fn content_rect(self) -> Rect = self.layout().content;
@@ -259,7 +290,9 @@ impl Browser {
     fn new_view(self) -> u32 {
         let lay : Layout = self.layout();
         let scale : f32 = self.window.scale();
-        let view : u32 = web::create_view(lay.content_width_px(scale), lay.content_height_px(scale), scale) catch {
+        // Pages get the system's scale only: the interface zoom (prefs: size of the
+        // interface) must not zoom them too; their own zoom is Tab.zoom.
+        let view : u32 = web::create_view(lay.content_width_px(scale), lay.content_height_px(scale), self.window.device_scale()) catch {
             print("lumiweb: the engine could not open a tab");
             return 0;
         };
@@ -274,6 +307,10 @@ impl Browser {
         let id : u64 = self.new_id();
         let mut t : Tab = tab::new(id, view, w, h);
         t.last_active = window::time();
+        t.zoom = prefs::page_zoom(self);
+        if view != 0 and t.zoom != 1.0 {
+            web::set_zoom(view, t.zoom);
+        }
         t
     }
 
@@ -488,7 +525,7 @@ impl Browser {
 
     // Loads what the user typed (a URL, a search or a lumi:// screen) in the active tab.
     public fn load(mut self, input : str) -> unit {
-        let url : str = address::from_input(input);
+        let url : str = address::from_input(input, prefs::search(self));
         let i : usize = self.active;
         if screens::is_screen_url(url) {
             let page : i32 = screens::page_for_url(url);
@@ -584,12 +621,32 @@ impl Browser {
     }
 
     // `step` 0 = back to 100 %.
+    // Every page to `zoom` (the default zoom was changed in the settings).
+    public fn zoom_all(mut self, zoom : f32) -> unit {
+        for i in 0..self.tabs.len() {
+            self.tabs[i].zoom = zoom;
+            let view : u32 = self.tabs[i].view;
+            web::set_zoom(view, zoom);
+        }
+    }
+
+    // The interface font again, after the setting changed (prefs::T_UI_FONT).
+    public fn reload_ui_font(mut self) -> unit {
+        let name : str = prefs::text(self, prefs::T_UI_FONT);
+        let font : Font = ui_font(name) catch {
+            self.show_toast(f"Nie znaleziono czcionki „{name}”: zostaje poprzednia.");
+            return;
+        };
+        self.canvas.set_font(theme::FONT_UI, font);
+        self.dirty = true;
+    }
+
     public fn zoom_by(mut self, step : f32) -> unit {
         let i : usize = self.active;
         if not self.tabs[i].is_web() {
             return;
         }
-        let z : f32 = if step == 0.0 { 1.0 } else { geom::clamp_f(self.tabs[i].zoom + step, 0.3, 3.0) };
+        let z : f32 = if step == 0.0 { prefs::page_zoom(self) } else { geom::clamp_f(self.tabs[i].zoom + step, 0.3, 3.0) };
         self.tabs[i].zoom = z;
         web::set_zoom(self.tabs[i].view, z);
         self.show_toast(f"Powiększenie: {(z * 100.0 + 0.5) as i32} %");
@@ -615,6 +672,7 @@ impl Browser {
     // Closes the menu and the popover panels (not dialogs, which need an answer).
     public fn close_overlays(mut self) -> unit {
         menu::close(self);
+        extbar::close_popup(self);
         self.sites.panel_open = false;
         self.notes.panel_open = false;
         self.dirty = true;
@@ -639,7 +697,7 @@ impl Browser {
         let h : u32 = lay.content_height_px(scale);
         let t : Tab = self.tabs[self.active];
         if t.view != 0 and (t.view_width != w or t.view_height != h) {
-            web::resize(t.view, w, h, scale);
+            web::resize(t.view, w, h, self.window.device_scale());
             self.tabs[self.active].view_width = w;
             self.tabs[self.active].view_height = h;
         }

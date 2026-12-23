@@ -1,12 +1,13 @@
 // browser::address — turning what the user typed into a URL.
 
 use import std::env;
+use crate::browser::strings;
 
 // "example.com"      -> "https://example.com"
 // "localhost:8080"   -> "http://localhost:8080"
 // "/home/me/a.html"  -> "file:///home/me/a.html"
-// "two words", "rust" -> a web search
-public fn from_input(input : str) -> str {
+// "two words", "rust" -> a web search with `search` (an address, %s = the query)
+public fn from_input(input : str, search : str) -> str {
     let text : str = trim(input);
     if text.len() == 0 {
         return "about:blank";
@@ -25,13 +26,13 @@ public fn from_input(input : str) -> str {
         return f"http://{text}";
     }
     if contains(text, ' ' as u8) or not contains(text, '.' as u8) {
-        return search_url(text);
+        return search_url(search, text);
     }
     f"https://{text}"
 }
 
-// TODO(settings): engine choice from ~/.config/lumiweb/search.txt like the first LumiWeb.
-public fn search_url(query : str) -> str = f"https://duckduckgo.com/?q={encode_query(query)}";
+// The search address `template` (prefs::search) with the query in place of %s.
+public fn search_url(template : str, query : str) -> str = strings::replace(template, "%s", encode_query(query));
 
 // What to show in the address bar for a URL (no "https://", no trailing "/").
 public fn display(url : str) -> str {
